@@ -1,0 +1,284 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Shutdown, TcpStream};
+use std::time::{Duration, Instant};
+
+use super::http::ServerConfig;
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const DRAIN_BUDGET_MS: u64 = 1000;
+const MAX_DRAIN_BYTES: usize = MAX_BODY_BYTES + 64 * 1024;
+const OPEN_PATH: &str = "/health";
+
+#[derive(Debug)]
+pub struct Refusal {
+    pub status: (u16, &'static str),
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Refusal {
+    fn new(status: u16, phrase: &'static str, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status: (status, phrase), code, message: message.into() }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(400, "Bad Request", "bad_request", message)
+    }
+}
+
+type WireResult<T> = std::result::Result<T, Refusal>;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKey(String);
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey(hidden)")
+    }
+}
+
+impl ApiKey {
+    pub fn new(key: &str) -> std::result::Result<Self, String> {
+        match !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            true => Ok(Self(key.to_string())),
+            false => Err("an API key must be visible ASCII characters without spaces".to_string()),
+        }
+    }
+
+    fn matches(&self, given: &str) -> bool {
+        let (known, given) = (self.0.as_bytes(), given.as_bytes());
+        let difference = known.iter().zip(given).fold(0, |all, (a, b)| all | (a ^ b));
+        known.len() == given.len() && std::hint::black_box(difference) == 0
+    }
+}
+
+#[derive(Debug, Default)]
+struct Head {
+    method: String,
+    path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    authorization: Option<String>,
+    content_length: usize,
+}
+
+#[derive(Debug)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub is_authorized: bool,
+    pub body: Vec<u8>,
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request read deadline exceeded"));
+        }
+        self.stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        self.stream.read(buf)
+    }
+}
+
+pub fn read_http_request(stream: &TcpStream, config: &ServerConfig) -> WireResult<HttpRequest> {
+    let on_loopback = stream.local_addr().is_ok_and(|addr| addr.ip().is_loopback());
+    let started = Instant::now();
+    let deadline = started + config.header_timeout.min(config.read_timeout);
+    let mut reader = BufReader::new(DeadlineReader { stream, deadline });
+    let head = read_head(&mut reader)?;
+    check_source(&head, on_loopback)?;
+    let is_authorized = has_key(&head, config.api_key.as_ref());
+    let is_open = head.path == OPEN_PATH && head.content_length == 0;
+    if !is_authorized && !is_open {
+        let message = "a valid 'Authorization: Bearer' key is required";
+        return Err(Refusal::new(401, "Unauthorized", "invalid_api_key", message));
+    }
+    if head.content_length > MAX_BODY_BYTES {
+        return Err(Refusal::new(413, "Payload Too Large", "bad_request", "request body exceeds limit"));
+    }
+    reader.get_mut().deadline = started + config.read_timeout;
+    let mut body = vec![0u8; head.content_length];
+    reader.read_exact(&mut body).map_err(|err| read_error(&err, "body"))?;
+    Ok(HttpRequest { method: head.method, path: head.path, is_authorized, body })
+}
+
+fn read_head(reader: &mut BufReader<DeadlineReader<'_>>) -> WireResult<Head> {
+    let request_line = read_bounded_line(reader, MAX_HEADER_BYTES, "request line")?;
+    if request_line.is_empty() {
+        return Err(Refusal::bad_request("empty request"));
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or_else(|| Refusal::bad_request("missing HTTP method"))?;
+    let path = parts.next().ok_or_else(|| Refusal::bad_request("missing HTTP path"))?;
+    let mut head = Head {
+        method: method.to_string(),
+        path: path.split('?').next().unwrap_or(path).to_string(),
+        ..Head::default()
+    };
+    let mut used = request_line.len();
+    loop {
+        let line = read_bounded_line(reader, MAX_HEADER_BYTES - used, "header")?;
+        if line.is_empty() {
+            return Err(Refusal::bad_request("unexpected EOF in headers"));
+        }
+        used += line.len();
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            return Ok(head);
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            read_header(&mut head, name.trim(), value.trim())?;
+        }
+    }
+}
+
+fn read_header(head: &mut Head, name: &str, value: &str) -> WireResult<()> {
+    match name.to_ascii_lowercase().as_str() {
+        "content-length" => {
+            head.content_length =
+                value.parse().map_err(|_| Refusal::bad_request("invalid Content-Length header"))?;
+        }
+        "host" => head.host = Some(value.to_string()),
+        "origin" => head.origin = Some(value.to_string()),
+        "authorization" => head.authorization = Some(value.to_string()),
+        "transfer-encoding" if !value.eq_ignore_ascii_case("identity") => {
+            return Err(Refusal::bad_request("chunked transfer-encoding is not supported"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn read_bounded_line(reader: &mut BufReader<DeadlineReader<'_>>, allowance: usize, what: &str) -> WireResult<String> {
+    let mut line = String::new();
+    let mut limited = reader.take(allowance as u64);
+    let read = limited.read_line(&mut line);
+    if limited.limit() == 0 && !line.ends_with('\n') {
+        return Err(Refusal::new(
+            431,
+            "Request Header Fields Too Large",
+            "bad_request",
+            format!("request line plus headers exceed {MAX_HEADER_BYTES} bytes"),
+        ));
+    }
+    read.map(|_| line).map_err(|err| read_error(&err, what))
+}
+
+fn read_error(err: &std::io::Error, what: &str) -> Refusal {
+    match err.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            Refusal::new(408, "Request Timeout", "bad_request", format!("timed out while reading {what}"))
+        }
+        _ => Refusal::bad_request(format!("failed to read {what}: {err}")),
+    }
+}
+
+fn check_source(head: &Head, on_loopback: bool) -> WireResult<()> {
+    match is_trusted_source(head.host.as_deref(), head.origin.as_deref(), on_loopback) {
+        true => Ok(()),
+        false => Err(Refusal::new(403, "Forbidden", "forbidden_origin", "requests from other sites are not allowed")),
+    }
+}
+
+fn has_key(head: &Head, key: Option<&ApiKey>) -> bool {
+    let given = head.authorization.as_deref().and_then(|value| value.split_once(' '));
+    key.is_none_or(|key| {
+        given.is_some_and(|(scheme, given)| scheme.eq_ignore_ascii_case("bearer") && key.matches(given.trim()))
+    })
+}
+
+fn host_name(authority: &str) -> &str {
+    match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => authority.split(':').next().unwrap_or(authority),
+    }
+}
+
+fn is_loopback_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_trusted_source(host: Option<&str>, origin: Option<&str>, on_loopback: bool) -> bool {
+    let host = host.map(host_name);
+    if on_loopback && host.is_some_and(|name| !is_loopback_name(name)) {
+        return false;
+    }
+    let Some(origin) = origin else {
+        return true;
+    };
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let origin_name = host_name(authority);
+    match on_loopback {
+        true => is_loopback_name(origin_name),
+        false => host.is_some_and(|name| name.eq_ignore_ascii_case(origin_name)),
+    }
+}
+
+pub fn drain_and_close(sock: &mut TcpStream) {
+    let _ = sock.flush();
+    let _ = sock.shutdown(Shutdown::Write);
+    let mut reader = DeadlineReader { stream: sock, deadline: Instant::now() + Duration::from_millis(DRAIN_BUDGET_MS) };
+    let mut buf = [0u8; 8192];
+    let mut drained = 0;
+    while drained < MAX_DRAIN_BYTES {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => drained += read,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_sites_cannot_reach_a_loopback_server() {
+        for (host, origin, trusted) in [
+            (Some("127.0.0.1:8080"), None, true),
+            (Some("localhost"), Some("http://localhost:3000"), true),
+            (Some("[::1]:8080"), Some("http://[::1]:8080"), true),
+            (None, None, true),
+            (Some("127.0.0.1:8080"), Some("https://evil.example"), false),
+            (Some("127.0.0.1:8080"), Some("null"), false),
+            (Some("evil.example:8080"), None, false),
+            (Some("127.0.0.1.evil.example"), None, false),
+            (Some("localhost"), Some("http://localhost.evil.example"), false),
+        ] {
+            assert_eq!(is_trusted_source(host, origin, true), trusted, "{host:?} {origin:?}");
+        }
+    }
+
+    #[test]
+    fn an_exposed_server_accepts_only_its_own_origin() {
+        let host = Some("192.168.1.5:8080");
+        assert!(is_trusted_source(host, None, false));
+        assert!(is_trusted_source(host, Some("http://192.168.1.5:8080"), false));
+        assert!(!is_trusted_source(host, Some("https://evil.example"), false));
+    }
+
+    #[test]
+    fn only_the_exact_bearer_key_is_accepted() {
+        let key = ApiKey::new("test-key").unwrap();
+        let check = |authorization: Option<&str>| {
+            let head = Head { authorization: authorization.map(str::to_string), ..Head::default() };
+            has_key(&head, Some(&key))
+        };
+        assert!(check(Some("Bearer test-key")) && check(Some("bearer  test-key")));
+        for wrong in [None, Some("test-key"), Some("Bearer test-ke"), Some("Bearer test-key1"), Some("Basic test-key")] {
+            assert!(!check(wrong), "{wrong:?}");
+        }
+        assert!(has_key(&Head::default(), None));
+        assert_eq!(format!("{key:?}"), "ApiKey(hidden)");
+        assert!(ApiKey::new("").is_err() && ApiKey::new("a b").is_err());
+    }
+}

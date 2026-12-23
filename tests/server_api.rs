@@ -1,0 +1,326 @@
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use tandem::json::{JsonValue, parse_json};
+use tandem::server::{
+    ApiKey, CompletionRequest, EngineBackend, HealthSnapshot, HttpServer, ModelEntry, RejectInfo, ServerConfig,
+    StreamEvent, SubmissionHandle, served_addresses,
+};
+
+const CALLS: &str = "Checking both.\n|<tool_call>|\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo \\\"N\\\"\"}}\n|</tool_call>|\n\
+    |<tool_call>|\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}\n|</tool_call>|";
+const QUOTED: &str = "The page says:\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": 1}}\n</tool_call>";
+const TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]"#;
+
+struct Scripted {
+    text: &'static str,
+    finish_reason: &'static str,
+}
+
+impl EngineBackend for Scripted {
+    fn submit(&self, _request: CompletionRequest) -> Result<SubmissionHandle, RejectInfo> {
+        let (events_tx, events) = mpsc::channel();
+        for (at, piece) in self.text.split('|').enumerate() {
+            let is_marker = at % 2 == 1;
+            let characters: Vec<char> = piece.chars().collect();
+            for part in characters.chunks(if is_marker { characters.len().max(1) } else { 3 }) {
+                let _ = events_tx.send(StreamEvent::Token { text: part.iter().collect(), token_id: 0, is_marker });
+            }
+        }
+        let _ = events_tx.send(StreamEvent::Done {
+            finish_reason: self.finish_reason,
+            prompt_tokens: 7,
+            completion_tokens: 9,
+        });
+        Ok(SubmissionHandle { req_id: 1, events })
+    }
+
+    fn cancel(&self, _req_id: u64) {}
+
+    fn health(&self) -> HealthSnapshot {
+        HealthSnapshot { status: "ok".to_string(), ..HealthSnapshot::default() }
+    }
+
+    fn models(&self) -> Vec<ModelEntry> {
+        Vec::new()
+    }
+}
+
+fn server(text: &'static str, finish_reason: &'static str, config: ServerConfig) -> HttpServer {
+    let config = ServerConfig { bind_addr: "127.0.0.1:0".to_string(), ..config };
+    HttpServer::start(config, Arc::new(Scripted { text, finish_reason })).expect("server")
+}
+
+fn send(server: &HttpServer, raw: &str) -> String {
+    let mut stream = TcpStream::connect(server.local_addr()).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream.write_all(raw.as_bytes()).expect("write");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("read");
+    answer
+}
+
+fn post(server: &HttpServer, headers: &str, fields: &str) -> String {
+    let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{fields}}}"#);
+    send(server, &format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    ))
+}
+
+fn field<'a>(value: &'a JsonValue, path: &str) -> &'a JsonValue {
+    path.split('.').fold(value, |value, key| match value {
+        JsonValue::Array(items) => &items[key.parse::<usize>().expect("index")],
+        other => other.as_object().and_then(|object| object.get(key)).unwrap_or(&JsonValue::Null),
+    })
+}
+
+fn body(answer: &str) -> JsonValue {
+    parse_json(answer.split_once("\r\n\r\n").expect("body").1).expect("JSON body")
+}
+
+#[test]
+fn a_whole_answer_carries_every_tool_call() {
+    let server = server(CALLS, "stop", ServerConfig::default());
+    let answer = body(&post(&server, "", TOOLS));
+    let choice = field(&answer, "choices.0");
+    assert_eq!(field(choice, "finish_reason").as_str(), Some("tool_calls"));
+    assert_eq!(field(choice, "message.content").as_str(), Some("Checking both."));
+    let calls = field(choice, "message.tool_calls").as_array().expect("calls");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(field(&calls[0], "function.name").as_str(), Some("get_weather"));
+    assert_eq!(field(&calls[0], "function.arguments").as_str(), Some(r#"{"city": "Oslo \"N\""}"#));
+    assert_eq!(field(&calls[1], "type").as_str(), Some("function"));
+    let id = |at: usize| field(&calls[at], "id").as_str().expect("id");
+    assert!(id(0).starts_with("call_") && id(0) != id(1));
+    assert_eq!(field(&answer, "usage.total_tokens").as_f64(), Some(16.0));
+}
+
+#[test]
+fn a_streamed_answer_rebuilds_to_the_same_calls() {
+    let server = server(CALLS, "stop", ServerConfig::default());
+    let answer = post(&server, "", &format!(r#"{TOOLS},"stream":true"#));
+    let chunks: Vec<JsonValue> = answer
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| parse_json(data).expect("chunk"))
+        .collect();
+    assert_eq!(field(&chunks[0], "choices.0.delta.role").as_str(), Some("assistant"));
+    let (mut content, mut calls): (String, Vec<(String, String, String)>) = Default::default();
+    for chunk in &chunks {
+        let delta = field(chunk, "choices.0.delta");
+        content.push_str(field(delta, "content").as_str().unwrap_or(""));
+        for call in field(delta, "tool_calls").as_array().unwrap_or(&[]) {
+            let index = field(call, "index").as_f64().expect("index") as usize;
+            if let Some(id) = field(call, "id").as_str() {
+                assert_eq!(index, calls.len());
+                let name = field(call, "function.name").as_str().expect("name");
+                calls.push((id.to_string(), name.to_string(), String::new()));
+            }
+            calls[index].2.push_str(field(call, "function.arguments").as_str().expect("arguments"));
+        }
+    }
+    assert_eq!(content, "Checking both.");
+    let arguments: Vec<&str> = calls.iter().map(|call| call.2.as_str()).collect();
+    assert_eq!(arguments, [r#"{"city": "Oslo \"N\""}"#, r#"{"city": "Rome"}"#]);
+    let last = chunks.last().expect("last chunk");
+    assert_eq!(field(last, "choices.0.finish_reason").as_str(), Some("tool_calls"));
+    assert!(answer.ends_with("data: [DONE]\n\n"));
+}
+
+#[test]
+fn a_cut_call_reports_length_and_plain_requests_keep_tags_as_text() {
+    let server = server("|<tool_call>|\n{\"name\": \"get_weather\", \"arguments\": {\"ci", "length", ServerConfig::default());
+    let cut = body(&post(&server, "", TOOLS));
+    assert_eq!(field(&cut, "choices.0.finish_reason").as_str(), Some("length"));
+    assert_eq!(field(&cut, "choices.0.message.content"), &JsonValue::Null);
+    let head = self::server("|<tool_call>|\n{\"na", "length", ServerConfig::default());
+    let cut = body(&post(&head, "", TOOLS));
+    assert_eq!(field(&cut, "choices.0.finish_reason").as_str(), Some("length"));
+    assert!(field(&cut, "choices.0.message.content").as_str().unwrap_or("").is_empty());
+    assert_eq!(field(&cut, "choices.0.message.tool_calls"), &JsonValue::Null);
+    let plain = body(&post(&server, "", r#""max_tokens":5"#));
+    assert!(field(&plain, "choices.0.message.content").as_str().expect("text").starts_with("<tool_call>"));
+}
+
+#[test]
+fn a_quoted_call_stays_in_the_content() {
+    let server = server(QUOTED, "stop", ServerConfig::default());
+    let answer = body(&post(&server, "", TOOLS));
+    assert_eq!(field(&answer, "choices.0.message.content").as_str(), Some(QUOTED));
+    assert_eq!(field(&answer, "choices.0.message.tool_calls"), &JsonValue::Null);
+    assert_eq!(field(&answer, "choices.0.finish_reason").as_str(), Some("stop"));
+}
+
+#[test]
+fn tool_arguments_are_always_an_object() {
+    let server = server("hi", "stop", ServerConfig::default());
+    let tool = |parameters: &str, strict: bool| {
+        format!(r#""tools":[{{"type":"function","function":{{"name":"f","strict":{strict},"parameters":{parameters}}}}}]"#)
+    };
+    for parameters in [
+        r#"{"oneOf":[{"type":"object"}]}"#,
+        r#"{"enum":[1,2]}"#,
+        r#"{"const":"x"}"#,
+        r#"{"not":{"type":"string"}}"#,
+        r#"{"patternProperties":{"^a":{"type":"string"}}}"#,
+        r#"{"allOf":[{"type":"object"},{"required":["a"]}]}"#,
+        r#"{"type":"object","properties":{"a":{"type":"string","maxLength":100000}}}"#,
+        r#"{"type":"object","properties":{"a":{"type":"integer","maximum":9223372036854775807}}}"#,
+    ] {
+        let strict = post(&server, "", &tool(parameters, true));
+        assert!(strict.starts_with("HTTP/1.1 400"), "{parameters}: {strict}");
+        let loose = post(&server, "", &tool(parameters, false));
+        assert!(loose.starts_with("HTTP/1.1 200") && loose.contains("X-Tandem-Schema-Relaxed: f: "), "{parameters}: {loose}");
+    }
+    let open = post(&server, "", &tool(r#"{"title":"T","description":"d","$defs":{}}"#, true));
+    assert!(open.starts_with("HTTP/1.1 200") && !open.contains("X-Tandem-Schema-Relaxed"), "{open}");
+}
+
+#[test]
+fn a_hostile_schema_gets_400_and_the_next_request_is_answered() {
+    let server = server("hi", "stop", ServerConfig::default());
+    let names: Vec<String> = (0..45_000).map(|at| format!(r#""n{at}""#)).collect();
+    let wide = format!(r#"{{"type":[{}],"required":[{}]}}"#, vec![r#""object""#; 45_000].join(","), names.join(","));
+    let long = format!(r#"{{"type":"object","properties":{{"{}":{{"type":"string"}}}}}}"#, "n".repeat(900_000));
+    for schema in [wide, long] {
+        let started = Instant::now();
+        let format = format!(r#""response_format":{{"type":"json_schema","json_schema":{{"name":"a","schema":{schema}}}}}"#);
+        let refused = post(&server, "", &format);
+        assert!(refused.starts_with("HTTP/1.1 400") && refused.len() < 2000, "{}", &refused[..200.min(refused.len())]);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(post(&server, "", r#""max_tokens":5"#).starts_with("HTTP/1.1 200"));
+    }
+}
+
+#[test]
+fn relaxed_schema_keywords_are_named_in_a_header() {
+    let server = server("hi", "stop", ServerConfig::default());
+    let loose = TOOLS.replace(r#"{"type":"string"}"#, r#"{"type":"string","pattern":"^a"}"#);
+    assert!(post(&server, "", &loose).contains("X-Tandem-Schema-Relaxed: get_weather: 'pattern' at '#/properties/city'\r\n"));
+    assert!(!post(&server, "", TOOLS).contains("X-Tandem-Schema-Relaxed"));
+    let format = r#""response_format":{"type":"json_schema","json_schema":{"name":"a","schema":{"type":"string","pattern":"^a"}}}"#;
+    let refused = post(&server, "", format);
+    assert!(refused.starts_with("HTTP/1.1 400") && refused.contains("'pattern'"), "{refused}");
+}
+
+#[test]
+fn a_key_is_checked_before_the_body_arrives() {
+    let key = ApiKey::new("test-key").expect("key");
+    let server = server("hi", "stop", ServerConfig { api_key: Some(key), ..ServerConfig::default() });
+    let started = Instant::now();
+    let refused = send(&server, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\n");
+    assert!(refused.starts_with("HTTP/1.1 401") && refused.contains("WWW-Authenticate: Bearer"), "{refused}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(post(&server, "Authorization: Bearer test-key\r\n", r#""max_tokens":5"#).starts_with("HTTP/1.1 200"));
+    let health = |headers: &str| send(&server, &format!("GET /health HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n"));
+    assert!(health("").ends_with("\r\n\r\n{\"status\":\"ok\"}"), "{}", health(""));
+    assert!(health("Authorization: Bearer wrong\r\n").ends_with("{\"status\":\"ok\"}"));
+    assert!(health("Authorization: Bearer test-key\r\n").contains("\"active\":0"));
+    assert!(send(&server, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n").starts_with("HTTP/1.1 401"));
+}
+
+#[test]
+fn a_reply_names_its_encoding() {
+    let server = server("Zürich", "stop", ServerConfig::default());
+    let answer = post(&server, "", r#""max_tokens":9"#);
+    assert!(answer.contains("\r\nContent-Type: application/json; charset=utf-8\r\n"), "{answer}");
+    assert!(answer.contains("Zürich"), "{answer}");
+}
+
+#[test]
+fn the_health_page_reads_no_body_from_a_client_without_the_key() {
+    let config = ServerConfig { api_key: Some(ApiKey::new("test-key").expect("key")), ..ServerConfig::default() };
+    let server = server("hello", "stop", config);
+    let health = "GET /health HTTP/1.1\r\nHost: localhost\r\n";
+    assert!(send(&server, &format!("{health}\r\n")).starts_with("HTTP/1.1 200"));
+
+    let started = Instant::now();
+    let refused = send(&server, &format!("{health}Content-Length: 2000000\r\n\r\n"));
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    assert!(started.elapsed() < Duration::from_secs(3), "the server waited for the body");
+}
+
+#[test]
+fn an_open_address_needs_a_key() {
+    let config = |api_key| ServerConfig { bind_addr: "0.0.0.0:0".to_string(), api_key, ..ServerConfig::default() };
+    let backend = Arc::new(Scripted { text: "hi", finish_reason: "stop" });
+    let refused = HttpServer::start(config(None), backend).err().expect("no key").to_string();
+    assert!(refused.contains("API key"), "{refused}");
+    assert_eq!(served_addresses(&config(ApiKey::new("test-key").ok())).expect("addresses").len(), 1);
+}
+
+#[test]
+fn slow_requests_are_cut_off_and_a_full_server_refuses_newcomers() {
+    let config = ServerConfig {
+        max_connections: 4,
+        header_timeout: Duration::from_millis(300),
+        read_timeout: Duration::from_millis(900),
+        ..ServerConfig::default()
+    };
+    let server = server("hi", "stop", config);
+    let slow_header = send(&server, "GET /health HTTP/1.1\r\nHost: local");
+    assert!(slow_header.starts_with("HTTP/1.1 408"), "{slow_header}");
+    let started = Instant::now();
+    let slow_body = send(&server, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n{");
+    assert!(slow_body.starts_with("HTTP/1.1 408"), "{slow_body}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    let config = ServerConfig { max_connections: 4, header_timeout: Duration::from_secs(2), ..ServerConfig::default() };
+    let server = self::server("hi", "stop", config);
+    let mut held: Vec<TcpStream> = (0..4).map(|_| TcpStream::connect(server.local_addr()).expect("connect")).collect();
+    let refused = send(&server, "");
+    assert!(refused.starts_with("HTTP/1.1 503") && refused.contains("Retry-After: "), "{refused}");
+    let mut oldest = held.remove(0);
+    oldest.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    oldest.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("write");
+    let mut answer = String::new();
+    oldest.read_to_string(&mut answer).expect("read");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    drop(held);
+}
+
+#[test]
+fn a_refused_client_that_already_sent_its_request_reads_why() {
+    let config = ServerConfig { max_connections: 1, header_timeout: Duration::from_secs(20), ..ServerConfig::default() };
+    let server = server("hi", "stop", config);
+    let held = TcpStream::connect(server.local_addr()).expect("connect");
+    let request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 300000\r\n\r\n{}",
+        "x".repeat(300_000)
+    );
+    let started = Instant::now();
+    for attempt in 0..30 {
+        let mut stream = TcpStream::connect(server.local_addr()).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        let sent = stream.write_all(request.as_bytes());
+        std::thread::sleep(Duration::from_millis(5));
+        let mut answer = String::new();
+        let read = stream.read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 503"), "attempt {attempt}: {sent:?} {read:?} {answer:?}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    drop(held);
+}
+
+#[test]
+fn silent_newcomers_do_not_delay_the_next_refusal() {
+    let config = ServerConfig { max_connections: 1, header_timeout: Duration::from_secs(20), ..ServerConfig::default() };
+    let server = server("hi", "stop", config);
+    let held: Vec<TcpStream> = (0..6).map(|_| TcpStream::connect(server.local_addr()).expect("connect")).collect();
+    let started = Instant::now();
+    let refused = send(&server, "");
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+    drop(held);
+}
+
+#[test]
+fn a_rebound_host_name_is_refused() {
+    let server = server("hi", "stop", ServerConfig::default());
+    let refused = send(&server, "GET /v1/models HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+}

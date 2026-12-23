@@ -1,0 +1,1386 @@
+{
+"prompt": "“Write a Python command line tool that finds duplicate files in a folder by size and hash, with clear error handling.”",
+"conditions": "Qwen3-8B Q4_K_M with the same DFlash2 drafter on an RTX 5050 Laptop, temperature 0, warm card, real time",
+"engines": [
+{
+"name": "TANDEM",
+"tokens": 848,
+"pieces": [
+[
+0.064,
+"<think>"
+],
+[
+0.09,
+"\n\n"
+],
+[
+0.116,
+"</think>"
+],
+[
+0.141,
+"\n\nHere"
+],
+[
+0.162,
+"'s a Python command line tool that finds duplicate files in a folder by"
+],
+[
+0.178,
+" **"
+],
+[
+0.198,
+"file"
+],
+[
+0.218,
+" size** and **hash**"
+],
+[
+0.238,
+"."
+],
+[
+0.258,
+" It includes **clear error handling**,"
+],
+[
+0.279,
+" **command line"
+],
+[
+0.298,
+" arguments"
+],
+[
+0.318,
+"**, and **output to"
+],
+[
+0.338,
+" console"
+],
+[
+0.358,
+"**.\n\n---\n\n### ✅ Features:\n- Finds"
+],
+[
+0.378,
+" duplicate files by **"
+],
+[
+0.398,
+"file"
+],
+[
+0.418,
+" size** and **hash**.\n- Handles"
+],
+[
+0.438,
+" errors"
+],
+[
+0.458,
+" like"
+],
+[
+0.477,
+" invalid paths, permission issues, etc.\n"
+],
+[
+0.497,
+"- Outputs duplicate"
+],
+[
+0.517,
+" groups"
+],
+[
+0.537,
+" to the console.\n\n"
+],
+[
+0.557,
+"---\n\n### 📌"
+],
+[
+0.577,
+" Requirements"
+],
+[
+0.597,
+":\nMake"
+],
+[
+0.618,
+" sure you have Python 3 installed.\n\n---\n\n"
+],
+[
+0.638,
+"### 📁"
+],
+[
+0.659,
+" File"
+],
+[
+0.678,
+" Structure:\n"
+],
+[
+0.699,
+"```\nduplicate_finder/\n"
+],
+[
+0.719,
+"│\n├── duplicate"
+],
+[
+0.74,
+"_finder.py\n└── README"
+],
+[
+0.761,
+".md\n```\n\n---\n\n### 📜 `duplicate_finder.py`\n\n```python"
+],
+[
+0.782,
+"\nimport os\nimport hashlib\nimport argparse"
+],
+[
+0.805,
+"\nfrom"
+],
+[
+0.83,
+" collections"
+],
+[
+0.856,
+" import defaultdict\n\ndef get"
+],
+[
+0.88,
+"_file_hash(file_path,"
+],
+[
+0.904,
+" block"
+],
+[
+0.928,
+"_size"
+],
+[
+0.951,
+"=6"
+],
+[
+0.976,
+"5536):\n    \"\"\""
+],
+[
+1.0,
+"Compute the hash of a file.\"\"\"\n   "
+],
+[
+1.024,
+" hash"
+],
+[
+1.049,
+"_md5 ="
+],
+[
+1.074,
+" hashlib.md5()\n    try:\n        with open(file_path, \""
+],
+[
+1.1,
+"rb\") as f:\n            for chunk in iter(lambda: f.read(block"
+],
+[
+1.125,
+"_size), b\"\"):\n                hash_md5.update(chunk)\n       "
+],
+[
+1.151,
+" return hash_md5.hexdigest"
+],
+[
+1.176,
+"()\n    except Exception as e:\n        print(f\"Error reading file {"
+],
+[
+1.201,
+"file_path}: {e"
+],
+[
+1.227,
+"}\")\n        return None\n\ndef find_duplicates"
+],
+[
+1.251,
+"(folder_path):\n    \"\"\"Find duplicate"
+],
+[
+1.276,
+" files in the"
+],
+[
+1.299,
+" given folder by"
+],
+[
+1.325,
+" size and hash.\"\"\"\n    if not os"
+],
+[
+1.349,
+".path.isdir(folder_path):\n        raise"
+],
+[
+1.374,
+" ValueError"
+],
+[
+1.398,
+"(f\"The"
+],
+[
+1.423,
+" path {folder_path} is not a"
+],
+[
+1.447,
+" valid directory.\")\n\n    files"
+],
+[
+1.471,
+"_by"
+],
+[
+1.496,
+"_size = defaultdict(list)\n"
+],
+[
+1.521,
+"    files"
+],
+[
+1.546,
+"_by_hash = defaultdict(list)\n\n    for root"
+],
+[
+1.573,
+", _,"
+],
+[
+1.598,
+" files in os.walk(folder_path):\n        for file in files:\n            file_path"
+],
+[
+1.625,
+" = os.path.join(root, file)\n            try:\n                file"
+],
+[
+1.65,
+"_size = os.path.getsize(file_path)\n                files"
+],
+[
+1.675,
+"_by_size"
+],
+[
+1.701,
+"[file_size"
+],
+[
+1.725,
+"].append(file"
+],
+[
+1.752,
+"_path)\n           "
+],
+[
+1.78,
+" except Exception as e:\n                print(f\"Error getting"
+],
+[
+1.806,
+" size"
+],
+[
+1.832,
+" of {file_path}: {e}\")\n                continue\n\n    #"
+],
+[
+1.856,
+" Filter"
+],
+[
+1.882,
+" out"
+],
+[
+1.905,
+" files with only one"
+],
+[
+1.93,
+" occurrence"
+],
+[
+1.957,
+"\n    for size"
+],
+[
+1.983,
+","
+],
+[
+2.008,
+" paths"
+],
+[
+2.034,
+" in files_by_size.items():\n        if len(paths"
+],
+[
+2.06,
+") > 1:\n            for path in paths:\n                try"
+],
+[
+2.086,
+":\n                    file"
+],
+[
+2.113,
+"_hash = get_file_hash(path)\n                    if"
+],
+[
+2.138,
+" file_hash:\n                        files_by"
+],
+[
+2.163,
+"_hash[file"
+],
+[
+2.189,
+"_hash].append(path)\n                except Exception as e:\n                    print(f\"Error"
+],
+[
+2.214,
+" processing {"
+],
+[
+2.24,
+"path}: {e}\")\n\n"
+],
+[
+2.264,
+"    # Find"
+],
+[
+2.289,
+" duplicates by"
+],
+[
+2.313,
+" hash\n    duplicates = ["
+],
+[
+2.337,
+"group"
+],
+[
+2.357,
+" for group in files"
+],
+[
+2.379,
+"_by_hash.values() if len(group) > 1]\n    return duplicates\n\n"
+],
+[
+2.399,
+"def main():\n    parser"
+],
+[
+2.421,
+" = argparse.ArgumentParser(description=\"Find duplicate files in a"
+],
+[
+2.443,
+" folder by size and hash.\")\n    parser.add_argument(\""
+],
+[
+2.464,
+"folder\","
+],
+[
+2.485,
+" type"
+],
+[
+2.506,
+"=str, help=\"The"
+],
+[
+2.528,
+" folder"
+],
+[
+2.55,
+" to"
+],
+[
+2.572,
+" search for duplicates"
+],
+[
+2.593,
+".\")\n    args"
+],
+[
+2.615,
+" = parser.parse_args()\n\n    try:\n        duplicates = find"
+],
+[
+2.641,
+"_duplicates(args.folder)\n        if duplicates:\n            print(\"Duplicate files found:\")\n           "
+],
+[
+2.662,
+" for group in duplicates"
+],
+[
+2.684,
+":\n                print(\""
+],
+[
+2.705,
+"  -"
+],
+[
+2.726,
+"\","
+],
+[
+2.747,
+" \""
+],
+[
+2.769,
+" "
+],
+[
+2.79,
+" -"
+],
+[
+2.812,
+"\"."
+],
+[
+2.834,
+"join(group))\n       "
+],
+[
+2.857,
+" else:\n            print(\"No duplicates found.\")\n    except Exception as e:\n        print(f\"Error:"
+],
+[
+2.879,
+" {e}\")\n\nif __name__ == \"__main__\":\n    main()\n"
+],
+[
+2.901,
+"```\n\n---\n\n### 📌 How to Use:\n\n"
+],
+[
+2.922,
+"1. Save the code"
+],
+[
+2.943,
+" above as"
+],
+[
+2.964,
+" `duplicate_finder.py`.\n2. Run the"
+],
+[
+2.985,
+" script from the command"
+],
+[
+3.008,
+" line:\n\n```bash\npython duplicate_finder.py /"
+],
+[
+3.037,
+"path/to/f"
+],
+[
+3.063,
+"older\n```\n\n---\n\n"
+],
+[
+3.09,
+"### 📌 Example Output:\n\n```\nDuplicate files found"
+],
+[
+3.114,
+":\n  - /path/to/f"
+],
+[
+3.139,
+"older/file1.txt "
+],
+[
+3.165,
+" - /"
+],
+[
+3.193,
+"path/to/folder/file2.txt\n  - /path/to/folder/photo"
+],
+[
+3.218,
+"1.jpg  - /path/to/f"
+],
+[
+3.245,
+"older/photo2.jpg\n```\n\n---\n\n### 📌 Notes"
+],
+[
+3.268,
+":\n"
+],
+[
+3.294,
+"- This script"
+],
+[
+3.318,
+" uses **MD"
+],
+[
+3.343,
+"5** for hashing,"
+],
+[
+3.367,
+" which is fast but"
+],
+[
+3.391,
+" not the"
+],
+[
+3.417,
+" most secure. For production"
+],
+[
+3.442,
+" use, consider using **SHA-2"
+],
+[
+3.467,
+"56**.\n- It walks"
+],
+[
+3.492,
+" through all"
+],
+[
+3.518,
+" subdirectories.\n"
+],
+[
+3.545,
+"- It skips"
+],
+[
+3.57,
+" files that"
+],
+[
+3.597,
+" can"
+],
+[
+3.624,
+"'t be read or"
+],
+[
+3.651,
+" have"
+],
+[
+3.676,
+" invalid"
+],
+[
+3.701,
+" paths.\n\n---\n\n"
+],
+[
+3.727,
+"Let me know if you'd like to add"
+],
+[
+3.754,
+" features like:\n- Saving"
+],
+[
+3.779,
+" results"
+],
+[
+3.804,
+" to a file\n- Deleting"
+],
+[
+3.828,
+" duplicates"
+],
+[
+3.854,
+"\n- GUI"
+],
+[
+3.879,
+" support\n- Support"
+],
+[
+3.903,
+" for different"
+],
+[
+3.93,
+" hash"
+],
+[
+3.956,
+" algorithms"
+],
+[
+3.983,
+"\n\n"
+],
+[
+4.009,
+"Happy"
+],
+[
+4.034,
+" coding"
+],
+[
+4.06,
+"! 🚀"
+]
+]
+},
+{
+"name": "llama.cpp",
+"tokens": 903,
+"pieces": [
+[
+0.048,
+"<think>"
+],
+[
+0.082,
+"\n\n"
+],
+[
+0.107,
+"</think>"
+],
+[
+0.132,
+"\n\nHere"
+],
+[
+0.156,
+"'s a Python command line tool that finds duplicate files in a folder by"
+],
+[
+0.181,
+" **file"
+],
+[
+0.206,
+" size** and **hash**"
+],
+[
+0.23,
+"."
+],
+[
+0.257,
+" It includes **clear error handling**,"
+],
+[
+0.282,
+" **command line"
+],
+[
+0.306,
+" arguments"
+],
+[
+0.329,
+"**, and **output to"
+],
+[
+0.354,
+" console"
+],
+[
+0.378,
+"**.\n\n---\n\n### ✅ Features:\n- Finds"
+],
+[
+0.402,
+" duplicate files by **"
+],
+[
+0.426,
+"file"
+],
+[
+0.45,
+" size** and **hash**.\n- Handles"
+],
+[
+0.476,
+" errors"
+],
+[
+0.5,
+" like"
+],
+[
+0.524,
+" invalid paths, permission"
+],
+[
+0.55,
+" issues, etc.\n- Outputs"
+],
+[
+0.582,
+" duplicate"
+],
+[
+0.609,
+" groups"
+],
+[
+0.636,
+" to the console.\n\n"
+],
+[
+0.664,
+"---\n\n### 📌"
+],
+[
+0.693,
+" Requirements"
+],
+[
+0.722,
+":\nMake"
+],
+[
+0.751,
+" sure you have Python 3 installed.\n\n---\n\n"
+],
+[
+0.78,
+"### 📁"
+],
+[
+0.808,
+" File"
+],
+[
+0.836,
+" Structure:\n"
+],
+[
+0.864,
+"```\nduplicate_finder/\n"
+],
+[
+0.893,
+"│\n├── duplicate"
+],
+[
+0.92,
+"_finder.py\n└── README"
+],
+[
+0.947,
+".md\n```\n\n---\n\n### 📜 `duplicate_finder.py`\n\n```python"
+],
+[
+0.974,
+"\nimport os\nimport hashlib\nimport argparse"
+],
+[
+1.001,
+"\nfrom"
+],
+[
+1.031,
+" collections"
+],
+[
+1.059,
+" import defaultdict\n\ndef get"
+],
+[
+1.087,
+"_file_hash(file_path,"
+],
+[
+1.116,
+" block"
+],
+[
+1.144,
+"_size"
+],
+[
+1.172,
+"=6"
+],
+[
+1.199,
+"5536):\n    \"\"\""
+],
+[
+1.227,
+"Compute the hash of a file.\"\"\"\n    hash"
+],
+[
+1.255,
+"_md5 ="
+],
+[
+1.283,
+" hashlib.md5()\n    try:\n        with open(file_path, \""
+],
+[
+1.323,
+"rb\") as f:\n            for chunk in iter(lambda: f.read(block"
+],
+[
+1.352,
+"_size), b\"\"):\n                hash_md5.update(chunk)\n       "
+],
+[
+1.381,
+" return hash_md5.hexdigest"
+],
+[
+1.41,
+"()\n    except Exception as e:\n        print(f\"Error reading file {"
+],
+[
+1.438,
+"file_path}: {e"
+],
+[
+1.467,
+"}\")\n        return None\n\ndef find_duplicates"
+],
+[
+1.494,
+"(folder_path):\n    \"\"\"Find duplicate"
+],
+[
+1.522,
+" files in the"
+],
+[
+1.549,
+" given folder by"
+],
+[
+1.577,
+" size and hash.\"\"\"\n    if not os"
+],
+[
+1.605,
+".path.isdir(folder_path):\n        raise"
+],
+[
+1.636,
+" ValueError"
+],
+[
+1.664,
+"(f\"The"
+],
+[
+1.691,
+" path {folder_path} is not a valid"
+],
+[
+1.719,
+" directory.\")\n\n    files"
+],
+[
+1.747,
+"_by"
+],
+[
+1.776,
+"_size = defaultdict(list)\n"
+],
+[
+1.803,
+"    files"
+],
+[
+1.831,
+"_by_hash = defaultdict(list)\n\n    for root"
+],
+[
+1.859,
+", _,"
+],
+[
+1.887,
+" files in os.walk(folder_path):\n        for file in files:\n            file_path"
+],
+[
+1.914,
+" = os.path.join(root, file)\n            try:\n                file"
+],
+[
+1.941,
+"_size = os.path.getsize(file_path)\n                files"
+],
+[
+1.968,
+"_by_size"
+],
+[
+1.995,
+"[file_size"
+],
+[
+2.023,
+"].append(file"
+],
+[
+2.05,
+"_path)\n           "
+],
+[
+2.077,
+" except Exception as e:\n                print(f\"Error getting"
+],
+[
+2.104,
+" size"
+],
+[
+2.131,
+" of {file_path}: {e}\")\n                continue\n\n    # Filter"
+],
+[
+2.159,
+" out"
+],
+[
+2.185,
+" files with only one occurrence"
+],
+[
+2.212,
+"\n    for size"
+],
+[
+2.239,
+","
+],
+[
+2.267,
+" paths"
+],
+[
+2.293,
+" in files_by_size.items():\n        if len(paths"
+],
+[
+2.321,
+") > 1:\n            for path in paths:\n                try"
+],
+[
+2.349,
+":\n                    file"
+],
+[
+2.376,
+"_hash = get_file_hash(path)\n                    if"
+],
+[
+2.405,
+" file_hash:\n                        files_by"
+],
+[
+2.445,
+"_hash[file"
+],
+[
+2.474,
+"_hash].append(path)\n                except Exception as e:\n                    print(f\"Error"
+],
+[
+2.502,
+" processing {"
+],
+[
+2.53,
+"path}: {e}\")\n\n"
+],
+[
+2.559,
+"    # Find"
+],
+[
+2.584,
+" duplicates by"
+],
+[
+2.61,
+" hash\n    duplicates = ["
+],
+[
+2.635,
+"group"
+],
+[
+2.66,
+" for group in files"
+],
+[
+2.686,
+"_by_hash.values() if len(group) > 1]\n    return duplicates\n\n"
+],
+[
+2.711,
+"def main():\n    parser"
+],
+[
+2.739,
+" = argparse.ArgumentParser(description=\"Find duplicate files in a"
+],
+[
+2.765,
+" folder by size and hash.\")\n    parser.add_argument(\""
+],
+[
+2.79,
+"folder\","
+],
+[
+2.815,
+" type"
+],
+[
+2.84,
+"=str, help=\"The"
+],
+[
+2.866,
+" folder to search for duplicates"
+],
+[
+2.891,
+".\")\n    args"
+],
+[
+2.917,
+" = parser.parse_args()\n\n    try:\n        duplicates = find"
+],
+[
+2.944,
+"_duplicates(args.folder)\n        if not"
+],
+[
+2.972,
+" duplicates:\n            print(\"No duplicates found.\")\n"
+],
+[
+2.999,
+"        else:\n            print(f"
+],
+[
+3.027,
+"\"Found"
+],
+[
+3.055,
+" {len(duplicates)} groups"
+],
+[
+3.082,
+" of duplicate"
+],
+[
+3.108,
+" files:\")\n"
+],
+[
+3.135,
+"            for i"
+],
+[
+3.162,
+", group in enumerate(duplicates,"
+],
+[
+3.19,
+" 1):\n                print(f\"\\"
+],
+[
+3.219,
+"nGroup {i}:\")\n                for file in group:\n                    print(f\""
+],
+[
+3.247,
+" "
+],
+[
+3.275,
+" - {file}\")\n    except Exception as e:\n        print(f\"Error:"
+],
+[
+3.303,
+" {e}\")\n\nif __name__ == \"__main__\":\n    main()\n"
+],
+[
+3.331,
+"```\n\n---\n\n### 📌 How to Use:\n\n"
+],
+[
+3.359,
+"1. Save the code"
+],
+[
+3.388,
+" above as"
+],
+[
+3.415,
+" `duplicate_finder.py`.\n2. Run the script from"
+],
+[
+3.443,
+" the command line:\n\n```bash\npython duplicate_finder.py /"
+],
+[
+3.471,
+"path/to/f"
+],
+[
+3.509,
+"older\n```\n\n---\n\n"
+],
+[
+3.537,
+"### 📌 Example Output:\n\n```\nFound"
+],
+[
+3.565,
+" 2"
+],
+[
+3.592,
+" groups of duplicate files:\n\nGroup 1:\n"
+],
+[
+3.62,
+"  - /path/to/f"
+],
+[
+3.649,
+"older/file1.txt"
+],
+[
+3.678,
+"\n  - /path/to/folder/file2.txt\n\nGroup 2:\n"
+],
+[
+3.706,
+"  - /path/to/folder/photo"
+],
+[
+3.734,
+"1.jpg\n  - /path/to/folder/photo"
+],
+[
+3.762,
+"2.jpg\n```\n\n---\n\n### 📌 Notes"
+],
+[
+3.788,
+":\n"
+],
+[
+3.815,
+"- This"
+],
+[
+3.841,
+" tool is"
+],
+[
+3.869,
+" **not"
+],
+[
+3.896,
+" recursive"
+],
+[
+3.922,
+"** by"
+],
+[
+3.951,
+" default,"
+],
+[
+3.979,
+" but it uses"
+],
+[
+4.007,
+" `os.walk()`"
+],
+[
+4.037,
+" to traverse all"
+],
+[
+4.065,
+" subdirectories.\n- You"
+],
+[
+4.094,
+" can extend"
+],
+[
+4.123,
+" it to support more"
+],
+[
+4.151,
+" hash"
+],
+[
+4.179,
+" types"
+],
+[
+4.207,
+" (e.g., SHA-256) or"
+],
+[
+4.237,
+" output"
+],
+[
+4.265,
+" to a file.\n"
+],
+[
+4.29,
+"- It"
+],
+[
+4.316,
+"'s safe"
+],
+[
+4.343,
+" to run"
+],
+[
+4.37,
+" on large"
+],
+[
+4.396,
+" directories"
+],
+[
+4.421,
+", but performance"
+],
+[
+4.448,
+" may vary.\n\nLet"
+],
+[
+4.474,
+" me know if you want"
+],
+[
+4.5,
+" to add features like:\n- Output to a file\n"
+],
+[
+4.526,
+"- GUI"
+],
+[
+4.553,
+" interface"
+],
+[
+4.58,
+"\n- Exclude"
+],
+[
+4.608,
+" certain"
+],
+[
+4.636,
+" file types\n- Use"
+],
+[
+4.665,
+" SHA"
+],
+[
+4.693,
+"-256 instead of MD"
+],
+[
+4.721,
+"5\n\nHappy"
+],
+[
+4.749,
+" coding! 🚀"
+]
+]
+}
+]
+}

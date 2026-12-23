@@ -1,0 +1,92 @@
+<!doctype html><meta charset="utf-8"><body style="margin:0;background:#000"><canvas id="c"></canvas><script src="scene.js"></script><script>
+const q = new URLSearchParams(location.search), WW = +(q.get('w') || 1600), HH = +(q.get('h') || 900), SPP = +(q.get('spp') || 64);
+window.state = { step: 'start' };
+const cv = document.getElementById('c'); cv.width = WW; cv.height = HH;
+const gl = cv.getContext('webgl2', { preserveDrawingBuffer: true, powerPreference: 'high-performance' }); gl.getExtension('EXT_color_buffer_float'); gl.getExtension('OES_texture_float_linear'); const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+const info = gl.getExtension('WEBGL_debug_renderer_info'); state.gpu = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : '';
+const key = b => Math.floor((b.lo[2] + 8) / 2.6) * 100 + Math.floor((b.lo[0] + 14) / 2.6); boxes.sort((a, b) => key(a) - key(b));
+const groups = []; let run = []; const close = () => { if (run.length) groups.push(run); run = []; };
+boxes.forEach((b, i) => { if (run.length && (key(b) !== key(boxes[run[0]]) || run.length >= 14)) close(); run.push(i); }); close();
+const boxData = new Float32Array(boxes.length * 16), groupData = new Float32Array(groups.length * 8);
+boxes.forEach((b, i) => boxData.set([...b.lo, b.rough, ...b.hi, b.metal, ...b.color, b.kind, b.bevel, b.coat, 0, 0], i * 16));
+groups.forEach((g, i) => { const lo = [0, 1, 2].map(k => Math.min(...g.map(j => boxes[j].lo[k]))), hi = [0, 1, 2].map(k => Math.max(...g.map(j => boxes[j].hi[k]))); groupData.set([...lo, g[0], ...hi, g.length], i * 8); });
+function floatTex(unit, w, h, data) { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, data); for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST); return t; }
+function canvasTex(unit, c, srgb = true) { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); gl.texImage2D(gl.TEXTURE_2D, 0, srgb ? gl.SRGB8_ALPHA8 : gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, c); gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); return t; }
+floatTex(0, 4, boxes.length, boxData); floatTex(1, 2, groups.length, groupData);
+canvasTex(2, boardC); canvasTex(3, metalC, false); canvasTex(4, glowC); canvasTex(5, lidC); canvasTex(6, etchC, false); canvasTex(7, tileC); canvasTex(8, screenC);
+const VS = `#version 300 es
+void main(){vec2 p=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(p,0,1);}`;
+const FS = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D;
+uniform sampler2D boxT, groupT, boardT, metalT, glowT, topT, etchT, tileT, screenT, prevT; uniform int groupN, frame, tiles; uniform vec2 size; uniform vec3 eye, at; uniform float half_angle; out vec4 result;
+uint s; float rand(){ s = s*747796405u+2891336453u; uint w=((s>>((s>>28u)+4u))^s)*277803737u; w=(w>>22u)^w; return float(w)/4294967296.; }
+struct Hit { float t; vec3 n; int id; };
+bool slab(vec3 o, vec3 inv, vec3 lo, vec3 hi, float far, out float t0, out vec3 a){ a=min((lo-o)*inv,(hi-o)*inv); vec3 b=max((lo-o)*inv,(hi-o)*inv); t0=max(max(a.x,a.y),a.z); float t1=min(min(b.x,b.y),b.z); return t1>=max(t0,0.) && t0<far; }
+Hit trace(vec3 o, vec3 d){
+  Hit h=Hit(1e9,vec3(0),-1); vec3 inv=1./d; float t; vec3 a;
+  if(d.y<0.){ t=-o.y*inv.y; vec3 p=o+d*t; if(t>1e-4){ if(p.x>-14.&&p.x<14.&&p.z>-8.&&p.z<17.) h=Hit(t,vec3(0,1,0),-2); else { t=(-.4-o.y)*inv.y; h=Hit(t,vec3(0,1,0),-3);} } }
+  if(d.z>0.){ t=(17.6-o.z)*inv.z; vec3 p=o+d*t; if(t<h.t&&abs(p.x)<13.5&&p.y>.3&&p.y<14.) h=Hit(t,vec3(0,0,-1),-4); }
+  for(int g=0;g<groupN;g++){ vec4 lo=texelFetch(groupT,ivec2(0,g),0), hi=texelFetch(groupT,ivec2(1,g),0); if(!slab(o,inv,lo.xyz,hi.xyz,h.t,t,a)) continue; int first=int(lo.w), n=int(hi.w);
+    for(int i=first;i<first+n;i++){ vec3 bl=texelFetch(boxT,ivec2(0,i),0).xyz, bh=texelFetch(boxT,ivec2(1,i),0).xyz; if(slab(o,inv,bl,bh,h.t,t,a) && t>1e-4){ vec3 m=step(vec3(t-1e-7),a); h=Hit(t,-sign(d)*m/max(dot(m,m),1.)*max(dot(m,m),1.),i); } } }
+  return h; }
+float soft(vec2 p, vec2 lo, vec2 hi, float e){ vec2 v=smoothstep(lo-e,lo+e,p)*(1.-smoothstep(hi-e,hi+e,p)); return v.x*v.y; }
+vec3 sky(vec3 o, vec3 d){
+  vec3 c=mix(vec3(.03,.04,.06),vec3(.07,.09,.13),smoothstep(-.1,1.,d.y));
+  if(d.y>.02){ vec3 p=o+d*((13.-o.y)/d.y); c+=vec3(.86,.94,1.05)*8.*soft(p.xz,vec2(-8,-6),vec2(6,1),.8); c+=vec3(1.)*3.*soft(p.xz,vec2(-12,-9),vec2(12,-6),.8); }
+  if(d.x>.02){ vec3 p=o+d*((17.-o.x)/d.x); c+=vec3(1.,.47,.18)*9.*soft(p.zy,vec2(-5,1.5),vec2(9,8),.9); }
+  if(d.x<-.02){ vec3 p=o+d*((-17.-o.x)/d.x); c+=vec3(.16,.43,1.)*9.*soft(p.zy,vec2(-5,1.5),vec2(10,8.5),.9); }
+  return c; }
+void basis(vec3 n, out vec3 u, out vec3 v){ float g=n.z>=0.?1.:-1., a=-1./(g+n.z), b=n.x*n.y*a; u=vec3(1.+g*n.x*n.x*a,g*b,-g*n.x); v=vec3(b,g+n.y*n.y*a,-n.y); }
+vec3 radiance(vec3 o, vec3 d){
+  vec3 L=vec3(0), T=vec3(1);
+  for(int k=0;k<6;k++){
+    Hit h=trace(o,d); if(h.id==-1){ L+=T*sky(o,d); break; }
+    vec3 p=o+d*h.t, n=h.n, c=vec3(.02), glowing=vec3(0); float rough=.5, metalness=0., coat=1.; vec2 uv=vec2((p.x+14.)/28.,(p.z+8.)/25.); float lod=k==0?0.:2.;
+    if(h.id==-2){ c=textureLod(boardT,uv,lod).rgb; metalness=textureLod(metalT,uv,lod).r; rough=mix(.24,.3,metalness); glowing=textureLod(glowT,uv,lod*.5).rgb*7.; coat=1.; }
+    else if(h.id==-3){ c=vec3(.012); rough=.35; }
+    else if(h.id==-4){ L+=T*textureLod(screenT,vec2((p.x+13.5)/27.,(p.y-.3)/13.7),0.).rgb*1.9; break; }
+    else {
+      vec4 a=texelFetch(boxT,ivec2(0,h.id),0), b=texelFetch(boxT,ivec2(1,h.id),0), e=texelFetch(boxT,ivec2(2,h.id),0), f=texelFetch(boxT,ivec2(3,h.id),0); int kind=int(e.w+.5);
+      c=e.rgb; rough=a.w; metalness=b.w; coat=f.y; bool up=n.y>.5;
+      if(kind==1&&up) c=textureLod(topT,uv,lod).rgb;
+      if(kind==2&&up){ float m=textureLod(etchT,uv,lod).r; float film=dot(d,n); c*=.75+.35*cos(vec3(0.,1.7,3.6)+film*14.+p.x*.55+p.z*.35); c=mix(c,vec3(.9,.94,1.),m*.9); rough=mix(rough,.42,m); glowing=vec3(.16,.19,.24)*m; }
+      if(kind>=10&&n.z<-.5){ vec2 q=(p.xy-a.xy)/(b.xy-a.xy); glowing=textureLod(tileT,vec2(q.x,(float(tiles-1-(kind-10))+q.y)/float(tiles)),0.).rgb*(k==0?3.2:5.); }
+      vec3 dl=p-a.xyz, dh=b.xyz-p, sd=mix(dl,-dh,step(dh,dl)), edge=abs(sd)+abs(n)*9.; float w=f.x;
+      vec3 lean=vec3(0); for(int q=0;q<3;q++) if(edge[q]<w){ float z=1.-edge[q]/w; lean[q]=(dh[q]<dl[q]?1.:-1.)*z*z; } n=normalize(n+lean);
+    }
+    L+=min(T*glowing,vec3(k==0?40.:5.));
+    if(dot(n,-d)<.02) n=normalize(n-d*(.02-dot(n,-d)+.001)/1.);
+    vec3 u,v; basis(n,u,v); vec3 wo=vec3(dot(-d,u),dot(-d,v),dot(-d,n)); float al=max(rough*rough,.002);
+    vec3 ws=normalize(vec3(wo.xy*al,wo.z)); float ph=6.2831853*rand(), z=(1.-rand())*(1.+ws.z)-ws.z, sn=sqrt(clamp(1.-z*z,0.,1.)); vec3 q=vec3(sn*cos(ph),sn*sin(ph),z)+ws, m=normalize(vec3(q.xy*al,max(q.z,1e-6)));
+    vec3 F0=mix(vec3(.04*coat),c,metalness), F=F0+(1.-F0)*pow(1.-clamp(dot(wo,m),0.,1.),5.); float ps=clamp(max(F.r,max(F.g,F.b)),.05,1.); if(metalness>.95) ps=1.;
+    vec3 wi; if(rand()<ps){ wi=reflect(-wo,m); if(wi.z<=0.) break; float ti=(1.-wi.z*wi.z)/(wi.z*wi.z); T*=F/ps*2./(1.+sqrt(1.+al*al*ti)); }
+    else { float r=sqrt(rand()), t=6.2831853*rand(); wi=vec3(r*cos(t),r*sin(t),0.); wi.z=sqrt(max(0.,1.-r*r)); T*=c*(1.-metalness)*(1.-F)/(1.-ps); }
+    d=normalize(u*wi.x+v*wi.y+n*wi.z); o=p+h.n*1e-3+d*1e-4; if(dot(d,h.n)<0.) d=normalize(d-2.*dot(d,h.n)*h.n);
+    if(k>2){ float r=max(T.r,max(T.g,T.b)); if(rand()>r) break; T/=r; }
+  } return L; }
+void main(){
+  ivec2 px=ivec2(gl_FragCoord.xy); s=uint(px.x)*1973u+uint(px.y)*9277u+uint(frame)*26699u+1u; rand(); s^=uint(frame)*7919u; rand();
+  vec3 f=normalize(at-eye), r=normalize(cross(vec3(0,1,0),f)), u=cross(f,r); float zoom=1./tan(radians(half_angle));
+  float j1=rand()+rand()-1., j2=rand()+rand()-1.; vec2 q=(gl_FragCoord.xy+vec2(j1,j2)*.75-.5*size)/(.5*size.y);
+  vec3 dir=normalize(f*zoom+r*q.x+u*q.y); float focus=dot(vec3(.8,1.6,-.1)-eye,f); vec3 aim=eye+dir*focus/dot(dir,f); float a=6.2831853*rand(), l=.11*sqrt(rand()); vec3 o=eye+(r*cos(a)+u*sin(a))*l;
+  vec3 c=radiance(o,normalize(aim-o)); if(any(isnan(c))||any(isinf(c))) c=vec3(0); c=min(c,vec3(45.));
+  result=vec4(c,1)+(frame>0?texelFetch(prevT,px,0):vec4(0)); }`;
+const SHOW = `#version 300 es
+precision highp float; uniform sampler2D t; uniform vec2 size; out vec4 result;
+vec3 at(vec2 p, float l){ vec4 v=textureLod(t,p,l); return v.rgb/max(v.a,1.); }
+vec3 aces(vec3 x){ return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.); }
+void main(){ vec2 p=gl_FragCoord.xy/size; vec3 c=at(p,0.), b=vec3(0); for(int i=2;i<7;i++){ vec2 e=exp2(float(i))/size; vec3 g=vec3(0); for(int x=-2;x<=2;x++) for(int y=-2;y<=2;y++) g+=at(p+vec2(x,y)*e*.7,float(i))*exp(-float(x*x+y*y)*.4); b+=g/7.; } c=mix(c,b/5.,.13);
+ vec2 v=p-.5; c*=1.-.55*dot(v,v)*1.6; c=aces(c*1.12); result=vec4(pow(c,vec3(1./2.2)),1); }`;
+function program(fs) { const p = gl.createProgram(); for (const [k, x] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]) { const h = gl.createShader(k); gl.shaderSource(h, x); gl.compileShader(h); if (!gl.getShaderParameter(h, gl.COMPILE_STATUS)) { state.error = gl.getShaderInfoLog(h); throw state.error; } gl.attachShader(p, h); } gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { state.error = gl.getProgramInfoLog(p); throw state.error; } return p; }
+const pt = program(FS), show = program(SHOW); gl.bindVertexArray(gl.createVertexArray());
+const target = () => { gl.activeTexture(gl.TEXTURE9); const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 8, gl.RGBA32F, WW, HH); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); return { t, f }; };
+const two = [target(), target()]; let frame = 0; gl.viewport(0, 0, WW, HH);
+gl.useProgram(pt); 'boxT groupT boardT metalT glowT topT etchT tileT screenT prevT'.split(' ').forEach((n, i) => gl.uniform1i(gl.getUniformLocation(pt, n), i)); gl.uniform1i(gl.getUniformLocation(pt, 'groupN'), groups.length); gl.uniform1i(gl.getUniformLocation(pt, 'tiles'), SAY.length); gl.uniform2f(gl.getUniformLocation(pt, 'size'), WW, HH);
+const CAM = (q.get('cam') || '.45,8.6,-12.6,.45,1.0,1.5,15.8').split(',').map(Number); gl.uniform3f(gl.getUniformLocation(pt, 'eye'), ...CAM.slice(0, 3)); gl.uniform3f(gl.getUniformLocation(pt, 'at'), ...CAM.slice(3, 6)); gl.uniform1f(gl.getUniformLocation(pt, 'half_angle'), CAM[6]);
+const frameAt = gl.getUniformLocation(pt, 'frame');
+const wait = () => new Promise(r => { const m = new MessageChannel(); m.port1.onmessage = r; m.port2.postMessage(0); });
+(async () => { state.boxes = boxes.length; state.groups = groups.length; const t0 = performance.now();
+  for (; frame < SPP; frame++) { gl.useProgram(pt); gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D, two[frame & 1].t); gl.bindFramebuffer(gl.FRAMEBUFFER, two[1 - (frame & 1)].f); gl.uniform1i(frameAt, frame); gl.drawArrays(gl.TRIANGLES, 0, 3); if (frame % 4 === 3) { gl.finish(); state.frame = frame; await wait(); } }
+  gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D, two[frame & 1].t); gl.generateMipmap(gl.TEXTURE_2D); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.useProgram(show); gl.uniform1i(gl.getUniformLocation(show, 't'), 9); gl.uniform2f(gl.getUniformLocation(show, 'size'), WW, HH); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.finish();
+  window.picture = () => cv.toDataURL('image/png'); state.ms = Math.round(performance.now() - t0); state.done = true; })().catch(e => { state.error = String(e); });
+</script>

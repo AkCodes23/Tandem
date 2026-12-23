@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this work, please credit it as below."
+type: software
+title: "TANDEM"
+abstract: "Local language model engine in Rust and CUDA that uses a laptop's graphics card and processor together."
+authors:
+  - alias: AkCodes23
+    website: "https://github.com/AkCodes23"
+repository-code: "https://github.com/AkCodes23/Tandem"
+license: PolyForm-Noncommercial-1.0.0
+date-released: 2026-12-23
+version: 0.1.0

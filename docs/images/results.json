@@ -1,0 +1,27 @@
+{
+  "one_user": [
+    {"title": "Qwen3-8B with a trained drafter", "rows": [["Chat", 134.8, 122.5], ["Reasoning", 332.2, 278.5], ["Code", 241.1, 196.7], ["Edit", 422.2, 333.2], ["Summary", 162.1, 149.1]]},
+    {"title": "Qwen2.5-3B, drafts copied from the chat", "rows": [["Chat", 164.0, 140.9], ["Reasoning", 223.3, 140.1], ["Code", 178.4, 138.9], ["Edit", 472.5, 227.2], ["Summary", 199.2, 136.9]]}
+  ],
+  "in_time": [["12 a second", 100.0, 31.1], ["16 a second", 65.3, 7.7], ["20 a second", 29.5, 8.0]],
+  "users": [["1 user", 143, 135], ["4 users", 538, 447], ["16 users", 1802, 1200]],
+  "pause": [
+    {"title": "Qwen2.5-3B", "rows": [["TANDEM", 52.9], ["llama.cpp, small batches", 119.7], ["llama.cpp, default", 410.5]]},
+    {"title": "Qwen3-8B", "rows": [["TANDEM", 122.9], ["llama.cpp, small batches", 256.8], ["llama.cpp, default", 974.6]]}
+  ],
+  "follow_up": [["After 1 second", 46, 228], ["After 5 seconds", 54, 403], ["After 15 seconds", 206, 348]],
+  "long_context": [
+    {"title": "One user", "top": 80, "rows": [["16,384 tokens", 69, 62], ["24,576 tokens", 65.0, 58.9], ["32,768 tokens", 33.0, 62.0]]},
+    {"title": "Four users, all together", "top": 270, "rows": [["16,384 tokens", 238, 221], ["24,576 tokens", 245.9, 215.9], ["32,768 tokens", 99.8, 222.5]]}
+  ],
+  "after_idle": [
+    {"title": "Qwen3-8B with a trained drafter", "top": 520, "rows": [["Chat", [107.5, 108.0], 109.2], ["Reasoning", [252.2, 259.4], 277.5], ["Code", [190.0, 193.6], 161.5], ["Edit", [484.3, 341.4], 350.3], ["Summary", [155.7, 152.8], 133.4]]},
+    {"title": "Qwen2.5-3B, drafts copied from the chat", "top": 790, "rows": [["Chat", [139.3, 151.2], 139.2], ["Reasoning", [157.9, 128.5], 137.0], ["Code", [148.4, 112.9], 132.2], ["Edit", [610.3, 740.2], 311.3], ["Summary", [201.9, 174.2], 133.9]]}
+  ],
+  "headline": [
+    ["422 tok/s", "editing code, 8B, warm GPU", "llama.cpp 333"],
+    ["100%", "in time at 12 requests/s, 3B", "llama.cpp 31%"],
+    ["53 ms", "median longest pause, 3B", "llama.cpp 120 ms"],
+    ["1.1 s", "cold start to first token, 3B", "llama.cpp 2.5 s"]
+  ]
+}

@@ -1,0 +1,25 @@
+[package]
+name = "tandem"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "Local language model engine that uses a laptop's graphics card and processor together"
+license = "PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/AkCodes23/Tandem"
+readme = "README.md"
+build = "build.rs"
+
+[lib]
+name = "tandem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tandem"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

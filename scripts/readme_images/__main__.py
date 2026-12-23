@@ -1,0 +1,31 @@
+import json
+from pathlib import Path
+
+from . import charts, diagrams
+
+FOLDER = Path(__file__).resolve().parents[2] / "docs" / "images"
+IMAGES = {
+    "glance": charts.glance,
+    "one-user": charts.one_user,
+    "many-users": charts.many_users,
+    "waiting": charts.waiting,
+    "long-context": charts.long_context,
+    "after-idle": charts.after_idle,
+    "architecture": diagrams.architecture,
+    "machine": diagrams.machine,
+    "one-pass": diagrams.one_pass,
+    "shared-blocks": diagrams.shared_blocks,
+    "drafting": diagrams.drafting,
+    "split-model": diagrams.split,
+    "reading-ahead": diagrams.reading_ahead,
+}
+
+
+def main():
+    data = json.loads((FOLDER / "results.json").read_text(encoding="utf-8"))
+    for name, draw in IMAGES.items():
+        for theme in ("light", "dark"):
+            (FOLDER / f"{name}-{theme}.svg").write_text(draw(theme, data), encoding="utf-8", newline="\n")
+
+
+main()
