@@ -26,7 +26,7 @@
   "shared_reading": {"before": 3155, "after": 1165},
   "headline": [
     ["442 tok/s", "editing code, 8B, warm GPU", "llama.cpp 359"],
-    ["99.6%", "in time at 12 requests/s, 3B", "llama.cpp 17%"],
+    ["99.6%", "in time at 12 requests/s, 3B", "llama.cpp 17 to 46%"],
     ["53 ms", "median longest pause, 3B", "llama.cpp 120 ms"],
     ["1.1 s", "cold start to first token, 3B", "llama.cpp 1.9 s"]
   ]

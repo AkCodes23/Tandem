@@ -10,7 +10,7 @@ TANDEM runs language models on a Windows laptop. It uses the graphics card (GPU)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/glance-dark.svg">
-  <img src="docs/images/glance-light.svg" alt="Four results. Editing code with Qwen3-8B: 442 tokens per second against 359 for llama.cpp. On Qwen2.5-3B: 99.6 percent of the requests in time at 12 a second against 17, median longest pause 53 ms against 120, first token 1.1 s after a cold start against 1.9." width="880">
+  <img src="docs/images/glance-light.svg" alt="Four results. Editing code with Qwen3-8B: 442 tokens per second against 359 for llama.cpp. On Qwen2.5-3B: 99.6 percent of the requests in time at 12 a second against 17 to 46, median longest pause 53 ms against 120, first token 1.1 s after a cold start against 1.9." width="880">
 </picture>
 
 On Qwen3-8B, TANDEM writes on average 6 to 23% faster than llama.cpp, depending on the task. Both engines use a drafter there, a small model that proposes the next tokens, and the GPU runs at full clock speed. llama.cpp is faster in some tests after idle time, and when an 8B model must hold a full 32,768 tokens. [Results](#results) has both sides.
@@ -97,7 +97,7 @@ Both engines draft. The chart shows averages over six texts per task, with answe
   <img src="docs/images/many-users-light.svg" alt="Column charts. Share of requests answered in time at 12, 16 and 20 requests a second: TANDEM 99.6, 74 and 27 percent, llama.cpp 17, 12 and 10 percent. Tokens per second with 1, 4 and 16 users: TANDEM 144, 553 and 1,819, llama.cpp 137, 449 and 1,236." width="880">
 </picture>
 
-On the left, requests arrive at random. A request is in time when its first token comes within 500 ms and the others take 50 ms or less on average. On the right, all users start together. All prompts are new, and neither engine drafts.
+On the left, requests arrive at random. A request is in time when its first token comes within 500 ms and the others take 50 ms or less on average. The chart shows one of three runs, and the results depend on the random load. At 12 requests a second TANDEM got 99.6 to 100% and llama.cpp 17 to 46%. At 16 it was 67 to 89% against 3 to 12%, and at 20 it was 27 to 50% against 9 to 10%. On the right, all users start together. All prompts are new, and neither engine drafts.
 
 ### Waiting
 
