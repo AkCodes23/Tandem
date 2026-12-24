@@ -44,10 +44,10 @@ For one user, speed is limited by how fast the weights can be read. Without draf
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.svg">
-  <img src="images/overview-light.svg" alt="Table with bars. TANDEM 0.2.0 compared with llama.cpp. One user: Chat, 8B with a drafter 24% faster, Reasoning, 8B with a drafter 34% faster, Code, 8B with a drafter 27% faster, Edit, 8B with a drafter 14% slower, Summary, 8B with a drafter 13% faster, 8B without a drafter 10% faster, 3B with default settings 13% faster, 3B split between GPU and CPU 9% faster. Several users, all together: 2 users, chat, 8B with a drafter 63% faster, 2 users, reasoning, 8B with a drafter 61% faster, 2 users, code, 8B with a drafter 49% faster, 2 users, edit, 8B with a drafter 68% faster, 2 users, summary, 8B with a drafter 24% faster, 4 users, chat, 8B with a drafter 33% faster, 4 users, reasoning, 8B with a drafter 3% faster, 4 users, code, 8B with a drafter level, 4 users, edit, 8B with a drafter 36% faster, 4 users, summary, 8B with a drafter 7% faster, 4 users, 8B without a drafter 13% faster, 8 users, 3B with default settings 27% faster, 8 users, 3B split between GPU and CPU 30% faster. Waiting time: 8 users send the same long text, 3B 21% faster, 4 users send the same long text, 8B 19% faster, First token of a new prompt, 3B 25% faster, First token of a new prompt, 8B 21% faster. Long context of 32,768 tokens, 8B: 1 user, 0.2.0 keeps 25,000 tokens 12% faster, 4 users, 0.2.0 keeps 25,000 tokens 18% faster, 1 user, all 32,768 tokens kept 43% slower, 4 users, all 32,768 tokens kept 49% slower." width="880">
+  <img src="images/overview-light.svg" alt="Table with bars. TANDEM 0.2.0 compared with llama.cpp. One user: Chat, 8B with a drafter 15% faster, Reasoning, 8B with a drafter 17% faster, Code, 8B with a drafter 20% faster, Edit, 8B with a drafter 29% faster, Summary, 8B with a drafter 7% faster, One more edit text, 8B with a drafter 14% slower, 8B without a drafter 10% faster, 3B with default settings 13% faster, 3B split between GPU and CPU 9% faster. Several users, all together: 2 users, chat, 8B with a drafter level, 2 users, reasoning, 8B with a drafter 18% faster, 2 users, code, 8B with a drafter 10% faster, 2 users, edit, 8B with a drafter 24% faster, 2 users, summary, 8B with a drafter 7% faster, 4 users, chat, 8B with a drafter 7% slower, 4 users, reasoning, 8B with a drafter 9% slower, 4 users, code, 8B with a drafter 21% slower, 4 users, edit, 8B with a drafter 14% faster, 4 users, summary, 8B with a drafter 12% slower, 4 users, 8B without a drafter 13% faster, 8 users, 3B with default settings 27% faster, 8 users, 3B split between GPU and CPU 30% faster. Waiting time: 8 users send the same long text, 3B 21% faster, 4 users send the same long text, 8B 19% faster, First token of a new prompt, 3B 25% faster, First token of a new prompt, 8B 21% faster. Long context of 32,768 tokens, 8B: 1 user, 0.2.0 keeps 25,000 tokens 12% faster, 4 users, 0.2.0 keeps 25,000 tokens 18% faster, 1 user, all 32,768 tokens kept 43% slower, 4 users, all 32,768 tokens kept 49% slower." width="880">
 </picture>
 
-The three programs took turns on 24 December, with three servers each and the same prompts. Each server got one short request first. The clocks were not recorded, except for the two rows with all 32,768 tokens. Thinking was off. The tables show medians. Values for several users are for all of them together.
+The three programs took turns on 24 December with the same prompts. In the rows without a drafter there were three servers each, and each server got one short request first. The clocks were not recorded there, except for the two rows with all 32,768 tokens. Thinking was off. The tables without a drafter show medians. Values for several users are for all of them together.
 
 **Without a drafter.** TANDEM copies drafts from the chat on Qwen2.5-3B, which is its default, and does not draft on Qwen3-8B. llama.cpp does not draft.
 
@@ -70,21 +70,53 @@ The three programs took turns on 24 December, with three servers each and the sa
 - *Shared text* means that all users send the same text of 9,000 characters, about 2,100 tokens, with a question of their own.
 - *Started with 32,768* means `--ctx 32768`. 0.1.0 moves six layers to the CPU. 0.2.0 holds 25,056 tokens and keeps all layers on the GPU. llama.cpp holds all 32,768 and was told to keep all layers on the GPU, with an 8-bit KV cache.
 
-**Qwen3-8B with its drafter,** tokens per second. llama.cpp drafts up to 15 tokens.
+### With a drafter, one to four users
+
+Qwen3-8B with its drafter, tokens per second for all users together. The GPU was warm, and the clocks were recorded. Each program ran on two servers. The tables show averages. Values within 2% of the best are bold.
+
+**One user,** six texts per task, answers of up to 320 tokens
 
 | | Chat | Reasoning | Code | Edit | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 user, 0.1.0 | **142.7** | **360.1** | **312.3** | 392.9 | **163.1** |
-| 1 user, 0.2.0 | **140.4** | **359.0** | **311.4** | 400.2 | **162.7** |
-| 1 user, llama.cpp | 113.3 | 268.2 | 244.9 | **466.1** | 143.6 |
-| 2 users, 0.1.0 | 169.8 | 403.8 | 287.2 | 311.7 | 183.5 |
-| 2 users, 0.2.0 | **226.6** | **516.8** | **407.2** | **365.8** | **207.7** |
-| 2 users, llama.cpp | 139.0 | 320.5 | 273.7 | 218.0 | 167.6 |
-| 4 users, 0.1.0 | 229.5 | 484.4 | 362.5 | 354.8 | 196.9 |
-| 4 users, 0.2.0 | **244.6** | **511.2** | **387.6** | **393.2** | **212.1** |
-| 4 users, llama.cpp | 183.7 | 497.1 | **386.4** | 288.8 | 198.7 |
+| TANDEM 0.1.0 | 135 | 339 | **247** | **457** | **168** |
+| TANDEM 0.2.0 | **138** | **347** | **246** | **449** | **169** |
+| llama.cpp, up to 15 drafted tokens | 113 | 295 | 206 | 348 | 148 |
+| llama.cpp, up to 7 drafted tokens | 121 | 244 | 203 | 287 | 158 |
 
-This test has one text per task and answers of up to 320 tokens for one user and 256 for more. Values within 2% of the best are bold. With one user both versions write the same answers at the same speed. In one of the three rounds each program was slower in most tasks, and the medians leave these rounds out. With several users the answers of the versions can differ, because larger passes round differently. llama.cpp is 16% faster on the edit text with one user. The [next section](#one-user) has six texts per task.
+**Two users,** the same six texts in three pairs, answers of up to 256 tokens
+
+| | Chat | Reasoning | Code | Edit | Summary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TANDEM 0.1.0 | 162 | 359 | 251 | 373 | 168 |
+| TANDEM 0.2.0 | **196** | **470** | **350** | **433** | **206** |
+| llama.cpp, up to 15 drafted tokens | 135 | 338 | 240 | 349 | 151 |
+| llama.cpp, up to 7 drafted tokens | **196** | 399 | 317 | 337 | 193 |
+
+**Two users who send the same text**
+
+| | Chat | Reasoning | Code | Edit | Summary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TANDEM 0.1.0 | 159 | 399 | 277 | 312 | 180 |
+| TANDEM 0.2.0 | **222** | **510** | **393** | **364** | 205 |
+| llama.cpp, up to 15 drafted tokens | 136 | 375 | 283 | 287 | 178 |
+| llama.cpp, up to 7 drafted tokens | 183 | 414 | 363 | 342 | **243** |
+
+**Four users who send the same text**
+
+| | Chat | Reasoning | Code | Edit | Summary |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TANDEM 0.1.0 | 240 | 495 | 371 | **421** | 195 |
+| TANDEM 0.2.0 | 239 | 496 | 378 | 387 | 205 |
+| llama.cpp, up to 15 drafted tokens | 176 | 500 | 379 | 269 | 202 |
+| llama.cpp, up to 7 drafted tokens | **258** | **544** | **478** | 340 | **232** |
+
+With two different texts TANDEM 0.2.0 is 7 to 24% faster than llama.cpp in reasoning, code, edits and summaries, and the two are level in chat. With four users TANDEM 0.2.0 is 14% faster than llama.cpp in edits and 7 to 21% slower in chat, reasoning, code and summaries. TANDEM runs its drafter for one user after another. A shared pass of the drafter for all users is planned. In edits for four users 0.2.0 is 8% slower than 0.1.0.
+
+The two rounds can differ. For two users who send the same chat text, llama.cpp with the limit of 7 got 220 and 146 tokens per second, and TANDEM 0.2.0 got 224 and 220. For two users with different texts, TANDEM's summaries were 14% faster in one round and level in the other, 216 against 189 and 196 against 198.
+
+**Correction.** Until the evening of 24 December this section used only llama.cpp's limit of 15 and one text per task. With several users llama.cpp is mostly faster with 7 than with 15. An earlier test for one user stays in the list of cases where llama.cpp is faster. In it one edit text ran at 400 tokens per second in 0.2.0, 393 in 0.1.0 and 466 in llama.cpp, with the limit of 15 and without a record of the clocks.
+
+### Without a drafter, split between GPU and CPU
 
 **Qwen2.5-3B with 20 of 36 layers on the GPU,** without drafting
 
@@ -105,7 +137,7 @@ The CPU part of a pass became faster, which helps when several users are active.
   <img src="images/one-user-light.svg" alt="Bar chart of tokens per second for one user on five tasks. TANDEM leads by 6 to 23 percent on Qwen3-8B and by 24 to 127 percent on Qwen2.5-3B." width="880">
 </picture>
 
-The tables show tokens per second after the first token. Each task has six texts with answers of up to 320 tokens, run in two rounds with a context of 4,096 tokens. In an edit the model returns given code with a small change, so most of the answer repeats the prompt. Thinking was turned off on Qwen3-8B, also for the reasoning texts.
+The tables show tokens per second after the first token. Each task has six texts with answers of up to 320 tokens, run in two rounds with a context of 4,096 tokens. This run was earlier than the one [above](#with-a-drafter-one-to-four-users) and has no 0.1.0, so the values differ a little. In an edit the model returns given code with a small change, so most of the answer repeats the prompt. Thinking was turned off on Qwen3-8B, also for the reasoning texts.
 
 **Qwen3-8B Q4_K_M with the DFlash2 drafter**
 
@@ -116,7 +148,7 @@ The tables show tokens per second after the first token. Each task has six texts
 | llama.cpp, up to 7 drafted tokens | 124.8 | 255.1 | 207.4 | 287.0 | 158.3 |
 | Lead over the better one | 11% | 16% | 20% | 23% | 6% |
 
-llama.cpp used `--spec-type draft-dflash2 --spec-draft-p-min 0`. TANDEM got 2.8, 7.1, 5.1, 9.7 and 3.6 tokens per round of drafting and checking on average. llama.cpp was faster on one of the 30 texts, a summary. On another edit text, in the [table above](#version-020-against-010), it was also faster.
+llama.cpp used `--spec-type draft-dflash2 --spec-draft-p-min 0`. TANDEM got 2.8, 7.1, 5.1, 9.7 and 3.6 tokens per round of drafting and checking on average. llama.cpp was faster on one of the 30 texts, a summary. On one more edit text, described [above](#with-a-drafter-one-to-four-users), it was also faster.
 
 **Qwen3-8B at temperature 0.7** (*0.1.0*), with `top_k` 40 and `top_p` 0.95
 
@@ -149,9 +181,9 @@ This test has three texts per task at temperature 0. The values are averages ove
 
 Only two of llama.cpp's n-gram modes were run here. In an earlier test of 0.1.0 with one text per task, the best of five modes reached 615 tokens per second on the edit text and TANDEM 630. The lead in edits therefore depends on the text and the mode.
 
-### The film in the README
+### Six coding prompts recorded with 0.1.0
 
-*0.1.0.* Six coding prompts were recorded once each on a warm GPU, with thinking off and up to 15 drafted tokens in llama.cpp. The table shows tokens per second. The leads come from unrounded speeds. The film shows prompt 6, because its lead is near the middle. llama.cpp showed its first token sooner there, after 48 ms against 64. The two answers are the same for the first 2,600 characters and then differ, because the engines round differently.
+*0.1.0.* Six coding prompts were recorded once each on a warm GPU, with thinking off and up to 15 drafted tokens in llama.cpp. The table shows tokens per second. The leads come from unrounded speeds. In prompt 6 llama.cpp showed its first token sooner, after 48 ms against 64. The two answers are the same for the first 2,600 characters and then differ, because the engines round differently.
 
 | Prompt | 1 | 2 | 3 | 4 | 5 | 6 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -169,6 +201,18 @@ On a warm GPU the lead for one user was then only 2 to 12% in the tests of both 
   <source media="(prefers-color-scheme: dark)" srcset="images/many-users-dark.svg">
   <img src="images/many-users-light.svg" alt="Column charts. Share of requests answered in time at 12, 16 and 20 requests a second: TANDEM 99.6, 74 and 27 percent, llama.cpp 17, 12 and 10 percent. Tokens per second with 1, 4 and 16 users: TANDEM 144, 553 and 1,819, llama.cpp 137, 449 and 1,236." width="880">
 </picture>
+
+### The recording in the README
+
+16 people send a short question at the same moment. The model is Qwen2.5-3B at 4 bits without drafting, with 16 slots, a shared context of 8,192 tokens and temperature 0. Each answer has up to 384 tokens. The server was new for every run, and the GPU was warm. The table shows tokens per second for all 16 together, with the wait for the first token included.
+
+| Program | Run 1 | Run 2 | Run 3 | Middle | Median first token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TANDEM 0.2.0 | 1,895 | 1,916 | 1,900 | 1,900 | 54 ms |
+| TANDEM 0.1.0 | 1,907 | 1,894 | 1,922 | 1,907 | 56 ms |
+| llama.cpp | 1,334 | 1,312 | 1,312 | 1,312 | 67 ms |
+
+The picture shows the middle run of 0.2.0 and of llama.cpp. Text appears when it arrived in the recording, rounded up to a thirtieth of a second. Markdown marks and empty lines are left out.
 
 ### All users start together
 

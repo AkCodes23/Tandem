@@ -37,14 +37,14 @@ Both commands need the GPU. The second also runs the programs in `tests/`, and m
 
 | File in `docs/images` | Made by |
 |---|---|
-| `*.svg` | `scripts/readme_images`. The charts take their numbers from `results.json`, and the diagrams have theirs in `diagrams.py` |
+| `live-*.svg` | `scripts/readme_images/live.py`, from the recorded timings in `live.json`. It needs Pillow and Windows fonts |
+| Other `*.svg` | `scripts/readme_images`. The charts take their numbers from `results.json`, and the diagrams have theirs in `diagrams.py` |
 | `hero.jpg` | `node scripts/hero/render.mjs`, a small path tracer that runs in Edge. The result was saved as JPEG |
-| `race.webp` | `scripts/readme_images/race.py`, from the recorded timings in `race.json` |
 
-This command draws the charts and diagrams again:
+These commands draw the charts, the diagrams and the moving picture again:
 
 ```powershell
-cd scripts; python -B -m readme_images
+cd scripts; python -B -m readme_images; python -B -m readme_images.live
 ```
 
 ## Licence of contributions
