@@ -1,0 +1,140 @@
+{
+ "model": "qwen3-8b",
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Fix the bug in calc.py, then say done.",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ]
+  }
+ ],
+ "max_tokens": 4096,
+ "stream": true,
+ "system": [
+  {
+   "type": "text",
+   "text": "You are a test assistant. This system text is our own.",
+   "cache_control": {
+    "type": "ephemeral"
+   }
+  }
+ ],
+ "tools": [
+  {
+   "name": "read",
+   "description": "A description in our own words.",
+   "eager_input_streaming": true,
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "offset": {
+      "type": "number",
+      "description": "A description in our own words."
+     },
+     "limit": {
+      "type": "number",
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "path"
+    ]
+   }
+  },
+  {
+   "name": "bash",
+   "description": "A description in our own words.",
+   "eager_input_streaming": true,
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "command": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "timeout": {
+      "type": "number",
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "command"
+    ]
+   }
+  },
+  {
+   "name": "edit",
+   "description": "A description in our own words.",
+   "eager_input_streaming": true,
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "edits": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "required": [
+        "oldText",
+        "newText"
+       ],
+       "properties": {
+        "oldText": {
+         "type": "string",
+         "description": "A description in our own words."
+        },
+        "newText": {
+         "type": "string",
+         "description": "A description in our own words."
+        }
+       }
+      },
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "path",
+     "edits"
+    ]
+   }
+  },
+  {
+   "name": "write",
+   "description": "A description in our own words.",
+   "eager_input_streaming": true,
+   "input_schema": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "content": {
+      "type": "string",
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "path",
+     "content"
+    ]
+   },
+   "cache_control": {
+    "type": "ephemeral"
+   }
+  }
+ ]
+}

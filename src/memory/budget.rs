@@ -94,11 +94,12 @@ impl HostRamSnapshot {
 pub struct VramRequest {
     pub limit_bytes: Option<usize>,
     pub reserve_bytes: usize,
+    pub full_context: bool,
 }
 
 impl From<Option<usize>> for VramRequest {
     fn from(limit_bytes: Option<usize>) -> Self {
-        Self { limit_bytes, reserve_bytes: DEFAULT_WDDM_RESERVE_BYTES }
+        Self { limit_bytes, reserve_bytes: DEFAULT_WDDM_RESERVE_BYTES, full_context: false }
     }
 }
 

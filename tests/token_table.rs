@@ -51,7 +51,7 @@ impl Load<'_> {
         let on_gpu = loaded.weights.token_embd.is_on_gpu();
         assert_eq!(loaded.stream_slots.is_some(), loaded.is_hybrid(), "a split model must be able to stream");
         let drafter = file.map(|file| DraftModel::load(&ctx, &file, &loaded).unwrap());
-        let bytes = loaded.arena.total_bytes() + drafter.as_ref().map_or(0, DraftModel::vram_bytes);
+        let bytes = loaded.planned_vram_bytes() + drafter.as_ref().map_or(0, DraftModel::vram_bytes);
         (InferenceEngine::with_drafter(ctx, loaded, drafter, 0).unwrap(), bytes, on_gpu)
     }
 

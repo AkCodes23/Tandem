@@ -1,0 +1,33 @@
+event: response.created
+data: {"type": "response.created", "response": {"id": "resp_0000000000000001", "object": "response", "status": "in_progress", "output": []}}
+
+event: response.output_item.added
+data: {"type": "response.output_item.added", "output_index": 0, "item": {"type": "reasoning", "id": "rs_0", "summary": [], "content": [{"type": "reasoning_text", "text": ""}], "status": "in_progress"}}
+
+event: response.reasoning_text.delta
+data: {"type": "response.reasoning_text.delta", "item_id": "rs_0", "output_index": 0, "content_index": 0, "delta": "I"}
+
+event: response.reasoning_text.delta
+data: {"type": "response.reasoning_text.delta", "item_id": "rs_0", "output_index": 0, "content_index": 0, "delta": " should"}
+
+event: response.reasoning_text.delta
+data: {"type": "response.reasoning_text.delta", "item_id": "rs_0", "output_index": 0, "content_index": 0, "delta": " look"}
+
+event: response.reasoning_text.delta
+data: {"type": "response.reasoning_text.delta", "item_id": "rs_0", "output_index": 0, "content_index": 0, "delta": " first"}
+
+event: response.reasoning_text.delta
+data: {"type": "response.reasoning_text.delta", "item_id": "rs_0", "output_index": 0, "content_index": 0, "delta": "."}
+
+event: response.output_item.done
+data: {"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_0", "summary": [], "content": [{"type": "reasoning_text", "text": "I should look first."}]}}
+
+event: response.output_item.added
+data: {"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "arguments": "", "id": "fc_0", "call_id": "call_00000000000000010000", "name": "bash", "status": "in_progress"}}
+
+event: response.output_item.done
+data: {"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "arguments": "{\"command\": \"ls -1\"}", "id": "fc_0", "call_id": "call_00000000000000010000", "name": "bash"}}
+
+event: response.completed
+data: {"type": "response.completed", "response": {"id": "resp_0000000000000001", "object": "response", "status": "completed", "output": [{"type": "reasoning", "id": "rs_0", "summary": [], "content": [{"type": "reasoning_text", "text": "I should look first."}]}, {"type": "function_call", "arguments": "{\"command\": \"ls -1\"}", "id": "fc_0", "call_id": "call_00000000000000010000", "name": "bash"}], "usage": {"input_tokens": 152, "output_tokens": 30, "total_tokens": 182, "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}}}
+

@@ -1,3 +1,4 @@
+mod agents;
 pub mod chat;
 pub mod engine_loop;
 pub mod http;
@@ -15,5 +16,5 @@ pub use http::{
 pub use engine_loop::{
     FINISH_DEADLINE, FINISH_LENGTH, FINISH_STOP, LoopConfig, LoopCounters, ServeLoop, StepEngine,
 };
-pub use prompt::build_prompt_tokens;
-pub use request::parse_completion_request;
+pub use prompt::{build_prompt_tokens, fit_prompt};
+pub use request::{THINKING_TOKENS, parse_completion_request};

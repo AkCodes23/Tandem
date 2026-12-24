@@ -1,9 +1,11 @@
 use std::arch::x86_64::*;
 use std::cell::RefCell;
 
-use crate::cpu::repack::{WeightTile, unpack_q4_k, unpack_q5_0, unpack_q6_k, unpack_q8_0};
+use crate::cpu::input::ActBlock;
+use crate::cpu::q4_k;
+use crate::cpu::repack::{WeightTile, unpack_q5_0, unpack_q6_k, unpack_q8_0};
 use crate::cpu::simd_avx512::{
-    Q8_1_BLOCK_BYTES, f16_to_f32, f32_to_f16, quantize_row_q8_1_scalar, read_u32_le,
+    Q8_1_BLOCK_BYTES, f16_to_f32, f32_to_f16, quantize_row_q8_1_scalar,
 };
 use crate::cpu::thread_pool::{CpuThreadPool, SharedMutPtr};
 use crate::tensor::DType;
@@ -13,7 +15,7 @@ pub(super) const UNIT_ELEMS: usize = 64;
 pub(super) const UNIT_VECS: usize = 16;
 pub(super) const UNIT_BLOCKS: usize = UNIT_ELEMS / 32;
 const UNITS_PER_CHUNK: usize = 16;
-const CHUNK_ELEMS: usize = UNITS_PER_CHUNK * UNIT_ELEMS;
+pub(super) const CHUNK_ELEMS: usize = UNITS_PER_CHUNK * UNIT_ELEMS;
 const MAX_SCALES_PER_UNIT: usize = 5;
 
 pub(super) const BATCHED_MIN_ROWS: usize = 2;
@@ -26,44 +28,18 @@ pub(super) fn supports_batched(dtype: DType, in_dim: usize) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct ActBlock {
-    values: [i32; 8],
-    scale: f32,
-    scaled_sum: f32,
-    half_sums: [i32; 2],
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c")]
-fn read_act_block(block: &[u8]) -> ActBlock {
-    let mut out = ActBlock::default();
-    // SAFETY: a Q8_1 block holds two FP16 values and then 32 bytes, which is what `values` holds.
-    unsafe {
-        let values = _mm256_loadu_si256(block[4..Q8_1_BLOCK_BYTES].as_ptr().cast());
-        _mm256_storeu_si256(out.values.as_mut_ptr().cast(), values);
-        let sums = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(1), values);
-        let pairs = _mm256_hadd_epi32(sums, sums);
-        let halves = _mm256_hadd_epi32(pairs, pairs);
-        out.half_sums = [_mm256_extract_epi32::<0>(halves), _mm256_extract_epi32::<4>(halves)];
-    }
-    let head = _mm_cvtph_ps(_mm_cvtsi32_si128(read_u32_le(block, 0) as i32));
-    out.scale = _mm_cvtss_f32(head);
-    out.scaled_sum = _mm_cvtss_f32(_mm_movehdup_ps(head));
-    out
-}
-
-struct Scratch {
-    codes: Vec<__m512i>,
-    scales: Vec<__m512>,
+pub(super) struct Scratch {
+    pub codes: Vec<__m512i>,
+    pub scales: Vec<__m512>,
 }
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch { codes: Vec::new(), scales: Vec::new() }) };
 }
 
-struct Shape {
-    out_dim: usize,
-    in_dim: usize,
+pub(super) struct Shape {
+    pub out_dim: usize,
+    pub in_dim: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71,17 +47,14 @@ struct Shape {
 pub(super) unsafe fn gemm_batched_avx512(
     dtype: DType,
     w: &[u8],
-    x: &[u8],
+    acts: &[ActBlock],
     y: &mut [f32],
     out_dim: usize,
     in_dim: usize,
-    n_rows: usize,
     row_bytes: usize,
     pool: Option<&CpuThreadPool>,
 ) {
-    let blocks = in_dim / 32;
-    let read = |at: usize| read_act_block(&x[at * Q8_1_BLOCK_BYTES..][..Q8_1_BLOCK_BYTES]);
-    let acts: Vec<ActBlock> = (0..n_rows * blocks).map(read).collect();
+    let n_rows = acts.len() / (in_dim / 32);
     let y = SharedMutPtr(y[..n_rows * out_dim].as_mut_ptr());
     let shape = Shape { out_dim, in_dim };
     let run = |_: usize, first: usize, last: usize| {
@@ -95,10 +68,10 @@ pub(super) unsafe fn gemm_batched_avx512(
                 // SAFETY: each tile of output rows belongs to one worker.
                 unsafe {
                     match dtype {
-                        DType::Q8_0 => tile_pass::<KIND_Q8_0>(&tile, &acts, &y, scratch, &shape),
-                        DType::Q5_0 => tile_pass::<KIND_Q5_0>(&tile, &acts, &y, scratch, &shape),
-                        DType::Q4K => tile_pass::<KIND_Q4_K>(&tile, &acts, &y, scratch, &shape),
-                        _ => tile_pass::<KIND_Q6_K>(&tile, &acts, &y, scratch, &shape),
+                        DType::Q8_0 => tile_pass::<KIND_Q8_0>(&tile, acts, &y, scratch, &shape),
+                        DType::Q5_0 => tile_pass::<KIND_Q5_0>(&tile, acts, &y, scratch, &shape),
+                        DType::Q4K => q4_k::tile_pass(&tile, acts, &y, scratch, &shape),
+                        _ => tile_pass::<KIND_Q6_K>(&tile, acts, &y, scratch, &shape),
                     }
                 }
             }
@@ -113,13 +86,11 @@ pub(super) unsafe fn gemm_batched_avx512(
 
 const KIND_Q8_0: usize = 0;
 const KIND_Q5_0: usize = 1;
-const KIND_Q4_K: usize = 2;
-const KIND_Q6_K: usize = 3;
+const KIND_Q6_K: usize = 2;
 
 const fn scales_per_unit(kind: usize) -> usize {
     match kind {
         KIND_Q8_0 | KIND_Q5_0 => 2,
-        KIND_Q4_K => 4,
         _ => MAX_SCALES_PER_UNIT,
     }
 }
@@ -142,7 +113,6 @@ unsafe fn tile_pass<const KIND: usize>(
         match KIND {
             KIND_Q8_0 => unpack_q8_0(tile, base, codes, scales),
             KIND_Q5_0 => unpack_q5_0(tile, base, codes, scales),
-            KIND_Q4_K => unpack_q4_k(tile, base, codes, scales),
             _ => unpack_q6_k(tile, base, codes, scales),
         }
         let row = |n: usize| &acts[n * blocks + base / 32..][..units * UNIT_BLOCKS];
@@ -192,10 +162,6 @@ unsafe fn add_rows<const KIND: usize, const R: usize>(
                     let b = q32_term(scales[1], second[r], b, offset);
                     _mm512_add_ps(totals[r], _mm512_add_ps(a, b))
                 }
-                KIND_Q4_K => {
-                    let total = _mm512_add_ps(totals[r], q4_k_term(&scales[..2], first[r], a));
-                    _mm512_add_ps(total, q4_k_term(&scales[2..4], second[r], b))
-                }
                 _ => {
                     let total = _mm512_add_ps(totals[r], q6_k_term(scales[0], &scales[1..3], first[r], a));
                     _mm512_add_ps(total, q6_k_term(scales[0], &scales[3..5], second[r], b))
@@ -229,14 +195,6 @@ fn q32_term(scale: __m512, dots: [__m512i; 2], act: &ActBlock, offset: i32) -> _
     let bias = _mm512_set1_epi32(offset * (act.half_sums[0] + act.half_sums[1]));
     let dot = _mm512_sub_epi32(_mm512_add_epi32(dots[0], dots[1]), bias);
     _mm512_mul_ps(_mm512_mul_ps(scale, _mm512_set1_ps(act.scale)), _mm512_cvtepi32_ps(dot))
-}
-
-#[inline]
-#[target_feature(enable = "avx512f")]
-fn q4_k_term(scales: &[__m512], dots: [__m512i; 2], act: &ActBlock) -> __m512 {
-    let dot = _mm512_cvtepi32_ps(_mm512_add_epi32(dots[0], dots[1]));
-    let product = _mm512_mul_ps(scales[0], _mm512_mul_ps(_mm512_set1_ps(act.scale), dot));
-    _mm512_sub_ps(product, _mm512_mul_ps(scales[1], _mm512_set1_ps(act.scaled_sum)))
 }
 
 #[inline]

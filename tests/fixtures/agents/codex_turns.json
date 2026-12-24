@@ -1,0 +1,278 @@
+{
+ "model": "qwen3-8b",
+ "stream": true,
+ "input": [
+  {
+   "type": "message",
+   "id": "msg_00000000-0000-0000-0000-000000000005",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "You are a test assistant. This system text is our own."
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_00000000-0000-0000-0000-000000000006",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "You are a test assistant. This system text is our own."
+    },
+    {
+     "type": "input_text",
+     "text": "You are a test assistant. This system text is our own."
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_00000000-0000-0000-0000-000000000007",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<note>Context in our own words.</note>"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_00000000-0000-0000-0000-000000000008",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "Fix the bug in calc.py, then say done."
+    }
+   ]
+  },
+  {
+   "type": "reasoning",
+   "id": "rs_1",
+   "summary": [],
+   "content": [
+    {
+     "type": "reasoning_text",
+     "text": "The user wants a fix. I should look at the file first."
+    }
+   ],
+   "encrypted_content": null
+  },
+  {
+   "type": "function_call",
+   "status": "completed",
+   "id": "fc_1",
+   "name": "exec_command",
+   "arguments": "{\"cmd\": \"ls -1\"}",
+   "call_id": "call_1"
+  },
+  {
+   "type": "function_call_output",
+   "id": "fco_00000000-0000-0000-0000-000000000009",
+   "call_id": "call_1",
+   "output": "README.md\ncalc.py\n"
+  },
+  {
+   "type": "reasoning",
+   "id": "rs_2",
+   "summary": [],
+   "content": [
+    {
+     "type": "reasoning_text",
+     "text": "The user wants a fix. I should look at the file first."
+    }
+   ],
+   "encrypted_content": null
+  },
+  {
+   "type": "function_call",
+   "status": "completed",
+   "id": "fc_2",
+   "name": "exec_command",
+   "arguments": "{\"cmd\": \"ls -1\"}",
+   "call_id": "call_2"
+  },
+  {
+   "type": "function_call_output",
+   "id": "fco_00000000-0000-0000-0000-000000000010",
+   "call_id": "call_2",
+   "output": "README.md\ncalc.py\n"
+  },
+  {
+   "type": "reasoning",
+   "id": "rs_3",
+   "summary": [],
+   "content": [
+    {
+     "type": "reasoning_text",
+     "text": "The user wants a fix. I should look at the file first."
+    }
+   ],
+   "encrypted_content": null
+  },
+  {
+   "type": "message",
+   "status": "completed",
+   "id": "msg_3",
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "The file adds the numbers correctly now. Done.",
+     "annotations": []
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_00000000-0000-0000-0000-000000000012",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "Now also check README.md, then say done."
+    }
+   ]
+  },
+  {
+   "type": "reasoning",
+   "id": "rs_4",
+   "summary": [],
+   "content": [
+    {
+     "type": "reasoning_text",
+     "text": "The user wants a fix. I should look at the file first."
+    }
+   ],
+   "encrypted_content": null
+  },
+  {
+   "type": "function_call",
+   "status": "completed",
+   "id": "fc_4",
+   "name": "exec_command",
+   "arguments": "{\"cmd\": \"ls -1\"}",
+   "call_id": "call_4"
+  },
+  {
+   "type": "function_call_output",
+   "id": "fco_00000000-0000-0000-0000-000000000013",
+   "call_id": "call_4",
+   "output": "README.md\ncalc.py\n"
+  },
+  {
+   "type": "reasoning",
+   "id": "rs_5",
+   "summary": [],
+   "content": [
+    {
+     "type": "reasoning_text",
+     "text": "The user wants a fix. I should look at the file first."
+    }
+   ],
+   "encrypted_content": null
+  },
+  {
+   "type": "function_call",
+   "status": "completed",
+   "id": "fc_5",
+   "name": "exec_command",
+   "arguments": "{\"cmd\": \"ls -1\"}",
+   "call_id": "call_5"
+  },
+  {
+   "type": "function_call_output",
+   "id": "fco_00000000-0000-0000-0000-000000000014",
+   "call_id": "call_5",
+   "output": "README.md\ncalc.py\n"
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "name": "exec_command",
+   "description": "A description in our own words.",
+   "strict": false,
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "cmd": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "justification": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "login": {
+      "type": "boolean",
+      "description": "A description in our own words."
+     },
+     "max_output_tokens": {
+      "type": "number",
+      "description": "A description in our own words."
+     },
+     "prefix_rule": {
+      "type": "array",
+      "description": "A description in our own words.",
+      "items": {
+       "type": "string"
+      }
+     },
+     "sandbox_permissions": {
+      "type": "string",
+      "description": "A description in our own words.",
+      "enum": [
+       "use_default",
+       "require_escalated"
+      ]
+     },
+     "shell": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "tty": {
+      "type": "boolean",
+      "description": "A description in our own words."
+     },
+     "workdir": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "yield_time_ms": {
+      "type": "number",
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "cmd"
+    ],
+    "additionalProperties": false
+   }
+  }
+ ],
+ "tool_choice": "auto",
+ "parallel_tool_calls": true,
+ "reasoning": {
+  "summary": "auto"
+ },
+ "store": false,
+ "include": [
+  "reasoning.encrypted_content"
+ ],
+ "prompt_cache_key": "00000000-0000-0000-0000-000000000001",
+ "client_metadata": {
+  "thread_id": "00000000-0000-0000-0000-000000000001",
+  "x-codex-turn-metadata": "A long text of our own.",
+  "x-codex-installation-id": "00000000-0000-0000-0000-000000000002",
+  "session_id": "00000000-0000-0000-0000-000000000001",
+  "originator": "codex_exec",
+  "turn_id": "00000000-0000-0000-0000-000000000003",
+  "x-codex-window-id": "00000000-0000-0000-0000-000000000001:0",
+  "root_turn_id": "00000000-0000-0000-0000-000000000003"
+ }
+}

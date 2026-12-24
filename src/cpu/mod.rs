@@ -1,7 +1,9 @@
 pub(crate) mod batched;
 mod dequantize;
+mod input;
 pub(crate) mod logits;
 mod one_row;
+mod q4_k;
 pub(crate) mod repack;
 pub mod simd_avx512;
 pub mod thread_pool;
@@ -10,6 +12,8 @@ use crate::error::{Result, TandemError};
 use crate::tensor::DType;
 
 pub use dequantize::{can_dequantize, dequantize_row};
+pub use input::QuantizedRows;
+use input::ActBlock;
 pub use simd_avx512::{
     Q2_K_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_0_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
     Q8_1_BLOCK_BYTES, QK_K, QK5_0, QK8_0, QK8_1, f16_to_f32, f32_to_f16,
@@ -40,6 +44,7 @@ pub fn detect_simd_level() -> SimdLevel {
 pub enum MatmulInput<'a> {
     F32(&'a [f32]),
     Q8_1(&'a [u8]),
+    Rows(&'a QuantizedRows),
 }
 
 type F16Dot = unsafe fn(&[u8], &[f32], usize) -> f32;
@@ -94,16 +99,15 @@ pub fn gemm_cpu(
     level: SimdLevel,
 ) -> Result<()> {
     const CONTEXT: &str = "gemm_cpu";
+    let refuse = |reason: String| Err(TandemError::invalid_input(CONTEXT, reason));
     let level = level.min(detect_simd_level());
     if out_dim == 0 || in_dim == 0 || n_rows == 0 {
-        return Err(TandemError::invalid_input(
-            CONTEXT,
-            format!("dimensions must be positive, got out={out_dim} in={in_dim} rows={n_rows}"),
-        ));
+        return refuse(format!("dimensions must be positive, got out={out_dim} in={in_dim} rows={n_rows}"));
     }
     let row_bytes = dtype.byte_size_for_elements(in_dim)?;
     ensure_len(CONTEXT, "w", w.len(), out_dim, row_bytes)?;
     ensure_len(CONTEXT, "y", y.len(), n_rows, out_dim)?;
+    let shape = GemmShape { out_dim, in_dim, n_rows, row_bytes };
     match (dtype, x) {
         (DType::F16, MatmulInput::F32(x)) => {
             ensure_len(CONTEXT, "x", x.len(), n_rows, in_dim)?;
@@ -112,41 +116,62 @@ pub fn gemm_cpu(
             matmul_tiles(w, row_bytes, y, out_dim, n_rows, pool, |w_row, n| unsafe {
                 dot(w_row, &x[n * in_dim..(n + 1) * in_dim], in_dim)
             });
+            Ok(())
         }
         (_, MatmulInput::Q8_1(x)) => {
-            let dot = quant_dot(dtype, level)?;
-            let blocks = in_dim / dtype.block_elements();
             let x_row_bytes = in_dim.div_ceil(QK8_1) * Q8_1_BLOCK_BYTES;
             ensure_len(CONTEXT, "x", x.len(), n_rows, x_row_bytes)?;
-            if level == SimdLevel::Avx512Vnni && n_rows == 1 && one_row::supports_one_row(dtype, in_dim) {
-                let x = &x[..x_row_bytes];
-                // SAFETY: the host supports `level`, and the slices were checked against the shape.
-                unsafe { one_row::gemv_one_row_avx512(dtype, w, x, y, out_dim, row_bytes, pool) };
-                return Ok(());
-            }
-            if level == SimdLevel::Avx512Vnni
-                && n_rows >= batched::BATCHED_MIN_ROWS
-                && batched::supports_batched(dtype, in_dim)
-            {
-                unsafe {
-                    batched::gemm_batched_avx512(
-                        dtype, w, x, y, out_dim, in_dim, n_rows, row_bytes, pool,
-                    );
-                }
-                return Ok(());
-            }
-            // SAFETY: the host supports `level`, and both slices hold `blocks` blocks.
-            matmul_tiles(w, row_bytes, y, out_dim, n_rows, pool, |w_row, n| unsafe {
-                dot(w_row, &x[n * x_row_bytes..(n + 1) * x_row_bytes], blocks)
-            });
+            gemm_quantized(dtype, w, &x[..n_rows * x_row_bytes], None, y, &shape, pool, level)
         }
-        (_, MatmulInput::F32(_)) => {
-            return Err(TandemError::invalid_input(
-                CONTEXT,
-                format!("weight dtype {dtype} needs Q8_1 input"),
-            ));
+        (_, MatmulInput::Rows(rows)) if rows.has_shape(n_rows, in_dim) => {
+            gemm_quantized(dtype, w, rows.bytes(), Some(rows.blocks()), y, &shape, pool, level)
         }
+        (_, MatmulInput::Rows(_)) => refuse(format!("the prepared input is not {n_rows} rows of {in_dim} values")),
+        (_, MatmulInput::F32(_)) => refuse(format!("weight dtype {dtype} needs Q8_1 input")),
     }
+}
+
+struct GemmShape {
+    out_dim: usize,
+    in_dim: usize,
+    n_rows: usize,
+    row_bytes: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_quantized(
+    dtype: DType,
+    w: &[u8],
+    x: &[u8],
+    prepared: Option<&[ActBlock]>,
+    y: &mut [f32],
+    shape: &GemmShape,
+    pool: Option<&CpuThreadPool>,
+    level: SimdLevel,
+) -> Result<()> {
+    let &GemmShape { out_dim, in_dim, n_rows, row_bytes } = shape;
+    let dot = quant_dot(dtype, level)?;
+    let has_vnni = level == SimdLevel::Avx512Vnni;
+    if has_vnni && n_rows == 1 && one_row::supports_one_row(dtype, in_dim) {
+        // SAFETY: the host supports `level`, and the slices were checked against the shape.
+        unsafe { one_row::gemv_one_row_avx512(dtype, w, x, y, out_dim, row_bytes, pool) };
+        return Ok(());
+    }
+    if has_vnni && n_rows >= batched::BATCHED_MIN_ROWS && batched::supports_batched(dtype, in_dim) {
+        let own = match prepared {
+            Some(_) => Vec::new(),
+            None => input::act_blocks(x),
+        };
+        let acts = prepared.unwrap_or(&own);
+        unsafe { batched::gemm_batched_avx512(dtype, w, acts, y, out_dim, in_dim, row_bytes, pool) };
+        return Ok(());
+    }
+    let blocks = in_dim / dtype.block_elements();
+    let x_row_bytes = x.len() / n_rows;
+    // SAFETY: the host supports `level`, and both slices hold `blocks` blocks.
+    matmul_tiles(w, row_bytes, y, out_dim, n_rows, pool, |w_row, n| unsafe {
+        dot(w_row, &x[n * x_row_bytes..(n + 1) * x_row_bytes], blocks)
+    });
     Ok(())
 }
 

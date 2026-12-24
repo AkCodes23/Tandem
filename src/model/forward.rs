@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use crate::cuda::graph::{CudaGraphRunner, DeviceStepState};
-use crate::cuda::{CapturedGraph, CudaContext, CudaStream, DevicePtr, PinnedHostBuffer};
+use crate::cuda::{CapturedGraph, CudaContext, CudaStream, PinnedHostBuffer};
 use crate::error::{Result, TandemError};
 use crate::kv_cache::{KV_BLOCK_SIZE, PagedKvManager};
 use crate::memory::vram_arena::{configure_l2_persisting_window, reset_l2_persisting_window};
@@ -16,7 +16,7 @@ use crate::model::gpu_pass::{GpuKernels, GpuPass, RowInputs};
 use crate::model::scratch::{BatchInputs, MAX_BATCH_ROWS, MAX_BATCH_SEQS, MAX_LOGIT_ROWS};
 use crate::model::stream::{STREAM_MIN_ROWS, StreamPass, StreamSlots, TouchedBlocks, WeightLane};
 use crate::model::token_table::TableRows;
-use crate::model::{KvDType, LoadedModel, ModelConfig};
+use crate::model::{KvDType, LoadedModel, ModelConfig, ShortContext};
 use crate::ops::{AttentionOps, AttentionTile, GpuOps, KvTables, Reach};
 use crate::sampler::Sampler;
 use crate::speculative::{PassCosts, PassSize};
@@ -226,6 +226,10 @@ impl InferenceEngine {
         &self.model.config
     }
 
+    pub fn short_context(&self) -> Option<ShortContext> {
+        self.model.short_context
+    }
+
     pub fn tokenizer(&self) -> &crate::tokenizer::Tokenizer {
         &self.model.tokenizer
     }
@@ -244,6 +248,10 @@ impl InferenceEngine {
 
     pub fn free_kv_blocks(&self) -> usize {
         self.model.kv_manager.free_blocks()
+    }
+
+    pub fn mapped_vram_bytes(&self) -> usize {
+        self.model.mapped_vram_bytes()
     }
 
     pub fn total_kv_blocks(&self) -> usize {
@@ -767,20 +775,18 @@ fn f32_bytes_mut(values: &mut [f32]) -> &mut [u8] {
     }
 }
 
-/// Pins the end of the arena, which holds the hot activations and the KV tail, in L2.
 fn configure_l2_window(
     ctx: &CudaContext,
     stream: &CudaStream,
     model: &LoadedModel,
     window_mib: usize,
 ) -> Result<bool> {
-    let kv = model.arena.kv_region();
-    let region_bytes = kv.byte_len.saturating_add(model.arena.scratch_region().byte_len);
-    let window_bytes = window_mib.saturating_mul(1024 * 1024).min(region_bytes);
+    let scratch = model.arena.scratch_region();
+    let window_bytes = window_mib.saturating_mul(1024 * 1024).min(scratch.byte_len);
     if window_bytes == 0 {
         return Ok(false);
     }
-    let base = DevicePtr(kv.ptr.as_raw() + (region_bytes - window_bytes) as u64);
+    let base = scratch.ptr.byte_add(scratch.byte_len - window_bytes);
     configure_l2_persisting_window(ctx, stream, base, window_bytes, 1.0)?;
     Ok(true)
 }

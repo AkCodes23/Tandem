@@ -1,11 +1,11 @@
 # TANDEM Inference Engine release packager (PowerShell 5.1 compatible).
 # Builds release binary, enforces a size limit of 8 MiB, stages bundle under
-# dist\tandem-v0.1.0-win-x64\, writes SHA256SUMS.txt, and creates the .zip archive.
+# dist\tandem-v0.2.0-win-x64\, writes SHA256SUMS.txt, and creates the .zip archive.
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$BundleName = "tandem-v0.1.0-win-x64"
+$BundleName = "tandem-v0.2.0-win-x64"
 $DistRoot = Join-Path $RepoRoot "dist"
 $StageDir = Join-Path $DistRoot $BundleName
 $ZipPath = Join-Path $DistRoot ($BundleName + ".zip")

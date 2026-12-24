@@ -1,27 +1,33 @@
 {
   "one_user": [
-    {"title": "Qwen3-8B with a trained drafter", "rows": [["Chat", 134.8, 122.5], ["Reasoning", 332.2, 278.5], ["Code", 241.1, 196.7], ["Edit", 422.2, 333.2], ["Summary", 162.1, 149.1]]},
-    {"title": "Qwen2.5-3B, drafts copied from the chat", "rows": [["Chat", 164.0, 140.9], ["Reasoning", 223.3, 140.1], ["Code", 178.4, 138.9], ["Edit", 472.5, 227.2], ["Summary", 199.2, 136.9]]}
+    {"title": "Qwen3-8B with a trained drafter", "rows": [["Chat", 138.4, 124.8], ["Reasoning", 348.2, 299.6], ["Code", 250.9, 209.6], ["Edit", 441.6, 358.5], ["Summary", 167.5, 158.3]]},
+    {"title": "Qwen2.5-3B, drafts copied from the chat", "rows": [["Chat", 170.1, 137.2], ["Reasoning", 247.6, 136.4], ["Code", 191.7, 137.2], ["Edit", 505.7, 223.1], ["Summary", 226.4, 135.6]]}
   ],
-  "in_time": [["12 a second", 100.0, 31.1], ["16 a second", 65.3, 7.7], ["20 a second", 29.5, 8.0]],
-  "users": [["1 user", 143, 135], ["4 users", 538, 447], ["16 users", 1802, 1200]],
+  "in_time": [["12 a second", 99.6, 17.1], ["16 a second", 74.3, 11.8], ["20 a second", 27.2, 10.2]],
+  "users": [["1 user", 144, 137], ["4 users", 553, 449], ["16 users", 1819, 1236]],
   "pause": [
-    {"title": "Qwen2.5-3B", "rows": [["TANDEM", 52.9], ["llama.cpp, small batches", 119.7], ["llama.cpp, default", 410.5]]},
-    {"title": "Qwen3-8B", "rows": [["TANDEM", 122.9], ["llama.cpp, small batches", 256.8], ["llama.cpp, default", 974.6]]}
+    {"title": "Qwen2.5-3B", "rows": [["TANDEM", 53.2], ["llama.cpp, small batches", 119.8], ["llama.cpp, default", 409.1]]},
+    {"title": "Qwen3-8B", "rows": [["TANDEM", 127.7], ["llama.cpp, small batches", 284.6], ["llama.cpp, default", 992.5]]}
   ],
   "follow_up": [["After 1 second", 46, 228], ["After 5 seconds", 54, 403], ["After 15 seconds", 206, 348]],
   "long_context": [
-    {"title": "One user", "top": 80, "rows": [["16,384 tokens", 69, 62], ["24,576 tokens", 65.0, 58.9], ["32,768 tokens", 33.0, 62.0]]},
-    {"title": "Four users, all together", "top": 270, "rows": [["16,384 tokens", 238, 221], ["24,576 tokens", 245.9, 215.9], ["32,768 tokens", 99.8, 222.5]]}
+    {"title": "One user", "top": 80, "rows": [["24,576", 65.7, 61.9], ["32,768", 65.6, 61.5], ["32,768 kept whole", 34.8, 61.5]]},
+    {"title": "Four users, all together", "top": 270, "rows": [["24,576", 248.4, 221.3], ["32,768", 250.1, 220.8], ["32,768 kept whole", 111.7, 220.8]]}
   ],
   "after_idle": [
     {"title": "Qwen3-8B with a trained drafter", "top": 520, "rows": [["Chat", [107.5, 108.0], 109.2], ["Reasoning", [252.2, 259.4], 277.5], ["Code", [190.0, 193.6], 161.5], ["Edit", [484.3, 341.4], 350.3], ["Summary", [155.7, 152.8], 133.4]]},
     {"title": "Qwen2.5-3B, drafts copied from the chat", "top": 790, "rows": [["Chat", [139.3, 151.2], 139.2], ["Reasoning", [157.9, 128.5], 137.0], ["Code", [148.4, 112.9], 132.2], ["Edit", [610.3, 740.2], 311.3], ["Summary", [201.9, 174.2], 133.9]]}
   ],
+  "since_first": [
+    {"title": "Several users send the same long text", "note": "first token of the last user, lower is better", "unit": " ms", "top": 3156, "rows": [["8 users", "Qwen2.5-3B", 1467.5, 499.1, 603.6], ["4 users", "Qwen3-8B", 3155.2, 1164.6, 1380.7]]},
+    {"title": "Qwen3-8B started with 32,768 tokens", "note": "tokens per second, 0.2.0 holds about 25,000 of them", "unit": "", "top": 268, "rows": [["1 user", "", 35.7, 69.47, 62.3], ["4 users", "", 109.7, 268.1, 227.8]]}
+  ],
+  "two_users": {"title": "Two users with a drafter, Qwen3-8B", "note": "tokens per second of both together, higher is better", "top": 517, "rows": [["Chat", 169.8, 226.6, 139.0], ["Reasoning", 403.8, 516.8, 320.5], ["Code", 287.2, 407.2, 273.7], ["Edit", 311.7, 365.8, 218.0], ["Summary", 183.5, 207.7, 167.6]]},
+  "shared_reading": {"before": 3155, "after": 1165},
   "headline": [
-    ["422 tok/s", "editing code, 8B, warm GPU", "llama.cpp 333"],
-    ["100%", "in time at 12 requests/s, 3B", "llama.cpp 31%"],
+    ["442 tok/s", "editing code, 8B, warm GPU", "llama.cpp 359"],
+    ["99.6%", "in time at 12 requests/s, 3B", "llama.cpp 17%"],
     ["53 ms", "median longest pause, 3B", "llama.cpp 120 ms"],
-    ["1.1 s", "cold start to first token, 3B", "llama.cpp 2.5 s"]
+    ["1.1 s", "cold start to first token, 3B", "llama.cpp 1.9 s"]
   ]
 }

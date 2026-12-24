@@ -8,7 +8,9 @@
 use std::time::Instant;
 
 use crate::error::{Result, TandemError};
+use crate::kv_cache::PagedKvManager;
 use crate::memory::HostRamSnapshot;
+use crate::model::ShortContext;
 use crate::model::forward::{BatchRow, InferenceEngine, RowOutput};
 use crate::model::scratch::{MAX_BATCH_ROWS, MAX_LOGIT_ROWS};
 use crate::profiler::InferenceMetrics;
@@ -119,7 +121,10 @@ impl InferenceEngine {
         if prompt.is_empty() || prompt.len() > max_context {
             return Err(TandemError::invalid_input(
                 CONTEXT,
-                format!("prompt has {} tokens, expected 1 to {max_context}", prompt.len()),
+                ShortContext::explain(
+                    self.short_context().filter(|_| !prompt.is_empty()),
+                    format!("prompt has {} tokens, expected 1 to {max_context}", prompt.len()),
+                ),
             ));
         }
 
@@ -190,10 +195,19 @@ impl InferenceEngine {
         tokens: usize,
         body: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.kv_mut().allocate_sequence(LOCAL_SEQ, tokens)?;
+        self.kv_mut().prepare(PagedKvManager::blocks_for_tokens(tokens));
+        let allocated = self.kv_mut().allocate_sequence(LOCAL_SEQ, tokens);
+        allocated.map_err(|error| self.explain_a_full_cache(error))?;
         let result = body(self);
         self.kv_mut().release_sequence(LOCAL_SEQ);
-        result
+        result.map_err(|error| self.explain_a_full_cache(error))
+    }
+
+    fn explain_a_full_cache(&self, error: TandemError) -> TandemError {
+        match (error, self.kv().refusal()) {
+            (TandemError::OutOfVram { .. }, Some(reason)) => TandemError::invalid_input("InferenceEngine::generate", reason),
+            (error, _) => error,
+        }
     }
 
     /// Text of `tokens` without the stop token that ended them.
@@ -344,7 +358,7 @@ impl InferenceEngine {
             decode_tps: per_second(decode_steps, run.decode_ms),
             graph_captures: self.graph_captures(),
             graph_replays,
-            arena_vram_mib: self.model.arena.total_bytes() as f64 / MIB,
+            arena_vram_mib: self.model.mapped_vram_bytes() as f64 / MIB,
             device_used_vram_mib,
             peak_vram_mib: device_used_vram_mib,
             vram_budget_mib: self.model.budget.usable_bytes as f64 / MIB,
@@ -402,7 +416,7 @@ mod tests {
         let seed = a.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(b * 1_442_695_041);
         (0..VOCAB)
             .map(|t| {
-                let mixed = seed.wrapping_add(t as u64 * 0x9E37_79B9_7F4A_7C15);
+                let mixed = seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 ((mixed >> 33) % 1000) as f32 * 0.01
             })
             .collect()

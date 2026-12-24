@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use tandem::error::{Result, TandemError};
 use tandem::gguf::GgufFile;
+use tandem::grammar::GrammarCache;
 use tandem::kv_cache::{KV_BLOCK_SIZE, KvConfig, PagedKvManager};
 use tandem::model::forward::{BatchRow, RowOutput};
 use tandem::prefix_store::{Released, SavedPrompts};
@@ -13,7 +14,7 @@ use tandem::sampler::Sampler;
 use tandem::scheduler::{AdmissionConfig, BatcherConfig, ContinuousBatcher};
 use tandem::server::engine_loop::{FINISH_DEADLINE, FINISH_LENGTH, FINISH_STOP, LoopConfig, ServeLoop, StepEngine};
 use tandem::server::http::{ChatMessage, CompletionRequest, EngineCommand, RejectInfo, StreamEvent};
-use tandem::server::parse_completion_request;
+use tandem::server::{THINKING_TOKENS, parse_completion_request};
 use tandem::tensor::DType;
 use tandem::tokenizer::Tokenizer;
 use tandem::DraftConfig;
@@ -178,6 +179,8 @@ struct Answer {
     finish: String,
 }
 
+const MOST_TURNS: usize = 4000;
+
 struct Host {
     serve: ServeLoop<ScriptedEngine, BusyKeeper>,
     commands: Sender<EngineCommand>,
@@ -227,17 +230,18 @@ impl Host {
 
     fn finish(&mut self, client: &Client) -> Answer {
         let mut text = String::new();
-        for _ in 0..2000 {
+        for _ in 0..MOST_TURNS {
             self.turn();
             while let Ok(event) = client.events.try_recv() {
                 match event {
                     StreamEvent::Token { text: more, .. } => text.push_str(&more),
                     StreamEvent::Done { finish_reason, .. } => return Answer { text, finish: finish_reason.to_string() },
+                    StreamEvent::Stopped { .. } => {}
                     other => panic!("unexpected event {other:?}"),
                 }
             }
         }
-        panic!("no answer within 2000 turns, reply {:?}", client.reply.try_recv());
+        panic!("no answer within {MOST_TURNS} turns, reply {:?}", client.reply.try_recv());
     }
 
     fn ask(&mut self, request: CompletionRequest) -> Answer {
@@ -269,7 +273,7 @@ impl Host {
 }
 
 fn request(messages: &[(&str, &str)], fields: &str) -> CompletionRequest {
-    let body = format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"max_tokens":1000{fields}}}"#);
+    let body = format!(r#"{{"messages":[{{"role":"user","content":"x"}}],"max_tokens":{THINKING_TOKENS}{fields}}}"#);
     let messages = messages.iter().map(|(role, content)| ChatMessage::new(*role, *content)).collect();
     CompletionRequest { messages, ..parse_completion_request(&body, 60_000).expect("request") }
 }
@@ -557,4 +561,52 @@ fn an_idle_server_reads_without_waiting_for_a_command() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(worker.join().expect("loop") > 400);
+}
+
+const CLOSING: &str = "\n\nI have to stop thinking here and give my answer now.\n</think>\n\n";
+
+#[test]
+fn long_thinking_is_closed_in_time_for_an_answer() {
+    let thinking_on = THINKING_OFF.replace("false", "true");
+    for tokenizer in [&QWEN3, &MINICPM5] {
+        for (limit, kept) in [(400, 100), (3072, 512)] {
+            let asked = CompletionRequest { max_tokens: limit, ..request(&[("user", "How many?")], &thinking_on) };
+            let answer = Host::new(tokenizer).reply_with(asked, &format!("<think>\n{}", "It may be two. ".repeat(900)));
+            assert_eq!(answer.finish, FINISH_LENGTH);
+            let (thought, after) = answer.text.split_once(CLOSING).expect("the thinking was closed");
+            assert!(thought.starts_with("<think>") && !after.contains(CLOSING), "{after}");
+            let used = tokenizer.encode(thought, false).len() + tokenizer.encode(CLOSING, false).len();
+            assert!((limit - kept).abs_diff(used) <= 2, "{used} tokens of {limit} before the answer");
+        }
+    }
+}
+
+#[test]
+fn thinking_that_ends_in_time_is_left_alone() {
+    let thinking_on = THINKING_OFF.replace("false", "true");
+    let reply = format!("<think>\nTwo or three. Two.\n</think>\n\n{}", body(20));
+    let limit = QWEN3.encode(&reply, false).len() + 1;
+    let asked = CompletionRequest { max_tokens: limit, ..request(&[("user", "How many?")], &thinking_on) };
+    let answer = Host::new(&QWEN3).reply_with(asked, &reply);
+    assert_eq!(answer, Answer { text: reply, finish: FINISH_STOP.to_string() });
+}
+
+#[test]
+fn closed_thinking_fits_the_grammar_of_a_json_answer() {
+    let fields = format!(r#"{},"response_format":{{"type":"json_object"}}"#, THINKING_OFF.replace("false", "true"));
+    let asked = request(&[("user", "How many?")], &fields);
+    let grammar = asked.chat.grammar.as_ref().expect("grammar");
+    let mut constraint = GrammarCache::default().constrain(grammar, &QWEN3, true).expect("constraint");
+    let tokens = [vec![QWEN3.token_id("<think>").expect("open")], QWEN3.encode("\nTwo", false), QWEN3.encode(CLOSING, false)];
+    assert!(tokens.concat().into_iter().all(|token| constraint.accept(token).expect("grammar")));
+    assert!(constraint.accept(QWEN3.encode("{", false)[0]).expect("grammar"));
+}
+
+#[test]
+fn an_answer_ends_before_a_stop_text() {
+    let ask = |stop: &str| request(&[("user", "Count.")], &format!(r#","stop":{stop}{THINKING_OFF}"#));
+    let answer = Host::new(&QWEN3).reply_with(ask(r#"["END","four"]"#), "one two three four five END six");
+    assert_eq!(answer, Answer { text: "one two three ".to_string(), finish: FINISH_STOP.to_string() });
+    let whole = Host::new(&QWEN3).reply_with(ask(r#""END""#), "one EN two EN");
+    assert_eq!(whole, Answer { text: "one EN two EN".to_string(), finish: FINISH_STOP.to_string() });
 }

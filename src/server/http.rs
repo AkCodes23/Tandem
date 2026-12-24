@@ -7,8 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::error::{Result, TandemError};
 use crate::json::json_escape;
 
+use super::agents;
+use super::engine_loop::{STATUS_OK, STATUS_SLOW};
 use super::request::parse_completion_request;
-use super::response::{Output, Reply, write_error, write_json_response, write_overloaded};
+use super::response::{self, Chat, Output, write_error, write_json_response};
 use super::wire::{HttpRequest, drain_and_close, read_http_request};
 
 pub use super::chat::ChatMessage;
@@ -29,6 +31,7 @@ pub struct ServerConfig {
     pub max_connections: usize,
     pub header_timeout: Duration,
     pub read_timeout: Duration,
+    pub idle_timeout: Duration,
     pub write_timeout: Duration,
     pub max_deadline_ms: u64,
     pub api_key: Option<ApiKey>,
@@ -41,6 +44,7 @@ impl Default for ServerConfig {
             max_connections: 64,
             header_timeout: Duration::from_secs(5),
             read_timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_secs(15),
             max_deadline_ms: DEFAULT_MAX_DEADLINE_MS,
             api_key: None,
@@ -54,6 +58,9 @@ pub enum StreamEvent {
         text: String,
         token_id: u32,
         is_marker: bool,
+    },
+    Stopped {
+        text: String,
     },
     Done {
         finish_reason: &'static str,
@@ -90,6 +97,7 @@ pub struct HealthSnapshot {
     pub queued: usize,
     pub kv_utilization_pct: f64,
     pub prefix_hit_rate_pct: f64,
+    pub slowdown: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +110,7 @@ pub struct ModelEntry {
 pub enum RejectInfo {
     Overloaded { retry_after_ms: u64, reason: String },
     Invalid { reason: String },
+    TooLong { reason: String },
     Unavailable { reason: String },
 }
 
@@ -119,6 +128,10 @@ pub enum EngineCommand {
     Cancel {
         req_id: u64,
     },
+    CountTokens {
+        request: CompletionRequest,
+        reply_tx: mpsc::Sender<std::result::Result<usize, RejectInfo>>,
+    },
     Health {
         reply_tx: mpsc::Sender<HealthSnapshot>,
     },
@@ -133,6 +146,9 @@ pub trait EngineBackend: Send + Sync + 'static {
     fn cancel(&self, req_id: u64);
     fn health(&self) -> HealthSnapshot;
     fn models(&self) -> Vec<ModelEntry>;
+    fn count_tokens(&self, _request: CompletionRequest) -> std::result::Result<usize, RejectInfo> {
+        Err(RejectInfo::Unavailable { reason: "this server cannot count tokens".to_string() })
+    }
 }
 
 /// Adapts an `mpsc::Sender<EngineCommand>` (owned by the single-threaded CUDA
@@ -218,6 +234,13 @@ impl EngineBackend for ChannelBackend {
             return Vec::new();
         }
         reply_rx.recv_timeout(self.reply_timeout).unwrap_or_default()
+    }
+
+    fn count_tokens(&self, request: CompletionRequest) -> std::result::Result<usize, RejectInfo> {
+        let gone = || RejectInfo::Unavailable { reason: "the engine has stopped".to_string() };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx.send(EngineCommand::CountTokens { request, reply_tx }).map_err(|_| gone())?;
+        reply_rx.recv_timeout(self.reply_timeout).map_err(|_| gone())?
     }
 }
 
@@ -411,7 +434,8 @@ fn answer(
     let _ = match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => {
             let health = backend.health();
-            let (code, reason) = if health.status == "ok" { (200, "OK") } else { (503, "Service Unavailable") };
+            let is_up = [STATUS_OK, STATUS_SLOW].contains(&health.status.as_str());
+            let (code, reason) = if is_up { (200, "OK") } else { (503, "Service Unavailable") };
             let body = match request.is_authorized {
                 true => health_body(&health),
                 false => format!(r#"{{"status":"{}"}}"#, json_escape(&health.status)),
@@ -420,7 +444,11 @@ fn answer(
         }
         ("GET", "/v1/models") => write_json_response(writer, 200, "OK", &[], &models_body(&backend.models())),
         ("POST", "/v1/chat/completions") => complete_chat(writer, &request.body, config, backend, shutdown),
-        (_, "/health" | "/v1/models" | "/v1/chat/completions") => {
+        ("POST", path) if agents::is_route(path) => {
+            let server = agents::Server { backend, shutdown, max_deadline_ms: config.max_deadline_ms };
+            agents::answer(writer, path, &request.body, server)
+        }
+        (_, path) if matches!(path, "/health" | "/v1/models" | "/v1/chat/completions") || agents::is_route(path) => {
             write_error(writer, (405, "Method Not Allowed"), INVALID, "method_not_allowed", "method not allowed")
         }
         _ => write_error(writer, (404, "Not Found"), INVALID, "not_found", "route not found"),
@@ -429,7 +457,7 @@ fn answer(
 
 fn health_body(snap: &HealthSnapshot) -> String {
     format!(
-        r#"{{"status":"{}","active":{},"queued":{},"kv_utilization_pct":{:.2},"prefix_hit_rate_pct":{:.2},"active_kv_blocks":{},"prefill_rows":{},"decode_rows":{},"forward_us":{},"step_us":{},"peak_batch_seqs":{},"preemptions":{}}}"#,
+        r#"{{"status":"{}","active":{},"queued":{},"kv_utilization_pct":{:.2},"prefix_hit_rate_pct":{:.2},"active_kv_blocks":{},"prefill_rows":{},"decode_rows":{},"forward_us":{},"step_us":{},"peak_batch_seqs":{},"preemptions":{},"slowdown":{:.2}}}"#,
         json_escape(&snap.status),
         snap.active,
         snap.queued,
@@ -441,7 +469,8 @@ fn health_body(snap: &HealthSnapshot) -> String {
         snap.forward_us,
         snap.step_us,
         snap.peak_batch_seqs,
-        snap.preemptions
+        snap.preemptions,
+        snap.slowdown
     )
 }
 
@@ -474,27 +503,10 @@ fn complete_chat(
         Ok(request) => request,
         Err(reason) => return write_error(writer, BAD_REQUEST, INVALID, "invalid_payload", &reason),
     };
-    let (model, is_streamed) = (request.model.clone(), request.stream);
-    let output = Output::new(&request.chat);
-    let handle = match backend.submit(request) {
-        Ok(handle) => handle,
-        Err(RejectInfo::Overloaded { retry_after_ms, reason }) => {
-            return write_overloaded(writer, retry_after_ms, reason);
-        }
-        Err(RejectInfo::Invalid { reason }) => {
-            return write_error(writer, BAD_REQUEST, INVALID, "invalid_request", &reason);
-        }
-        Err(RejectInfo::Unavailable { reason }) => {
-            let status = (503, "Service Unavailable");
-            return write_error(writer, status, "server_error", "engine_unavailable", &reason);
-        }
-    };
-    let reply = Reply { writer, handle, backend, shutdown, model, output };
-    match is_streamed {
-        true => reply.stream(),
-        false => reply.whole(),
-    }
-    Ok(())
+    let (model, output) = (request.model.clone(), Output::new(&request.chat));
+    let has_role = output.is_parsed();
+    let format = |handle: &SubmissionHandle| Chat::new(handle, &model, has_role);
+    response::answer(writer, request, output, backend, shutdown, format)
 }
 
 #[cfg(test)]
@@ -583,6 +595,47 @@ mod tests {
                 owned_by: "tandem".to_string(),
             }]
         }
+    }
+
+    struct SlowCard;
+
+    impl EngineBackend for SlowCard {
+        fn submit(&self, _: CompletionRequest) -> std::result::Result<SubmissionHandle, RejectInfo> {
+            Err(RejectInfo::TooLong { reason: "prompt is too long: 9 tokens > 8 maximum".to_string() })
+        }
+
+        fn cancel(&self, _: u64) {}
+
+        fn health(&self) -> HealthSnapshot {
+            HealthSnapshot { status: STATUS_SLOW.to_string(), slowdown: 5.25, ..HealthSnapshot::default() }
+        }
+
+        fn models(&self) -> Vec<ModelEntry> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_full_context_is_reported_with_the_code_that_agents_know() {
+        let config = ServerConfig { bind_addr: "127.0.0.1:0".to_string(), ..ServerConfig::default() };
+        let server = HttpServer::start(config, Arc::new(SlowCard)).unwrap();
+        for stream in [true, false] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"stream":{stream}}}"#);
+            let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}", body.len());
+            let answer = http_request(&server.local_addr().to_string(), &format!("{head}\r\n\r\n{body}"));
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+            assert!(answer.contains(r#""code":"context_length_exceeded""#), "{answer}");
+            assert!(answer.contains(r#""message":"prompt is too long: 9 tokens > 8 maximum""#), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_slow_card_is_named_and_the_server_still_counts_as_up() {
+        let config = ServerConfig { bind_addr: "127.0.0.1:0".to_string(), ..ServerConfig::default() };
+        let server = HttpServer::start(config, Arc::new(SlowCard)).unwrap();
+        let health = http_request(&server.local_addr().to_string(), "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+        assert!(health.contains(r#""status":"slow""#) && health.contains(r#""slowdown":5.25"#), "{health}");
     }
 
     fn http_request(addr: &str, raw: &str) -> String {

@@ -138,6 +138,10 @@ impl Sampler {
         self.constraint.as_ref()
     }
 
+    pub fn accept(&mut self, token: u32) -> Result<bool> {
+        self.constraint.as_mut().map_or(Ok(true), |constraint| constraint.accept(token))
+    }
+
     pub fn picks_largest_logit(&self) -> bool {
         self.config.temperature <= 0.0 && !self.config.penalizes_repeats() && self.constraint.is_none()
     }

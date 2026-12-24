@@ -38,6 +38,10 @@ impl OutputParser {
         self.calls
     }
 
+    pub fn is_mid_call(&self) -> bool {
+        matches!(self.phase, Phase::Arguments { .. })
+    }
+
     pub fn push(&mut self, text: &str) -> Vec<Delta> {
         let mut out = Vec::new();
         match self.phase {

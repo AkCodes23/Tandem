@@ -1,0 +1,195 @@
+{
+ "max_tokens": 4096,
+ "messages": [
+  {
+   "content": [
+    {
+     "text": "<note>Context in our own words.</note>",
+     "type": "text"
+    },
+    {
+     "text": "Fix the bug in calc.py, then say done.",
+     "type": "text"
+    }
+   ],
+   "role": "user"
+  },
+  {
+   "content": [
+    {
+     "signature": "c2ln",
+     "thinking": "The user wants a fix. I should look at the file first.",
+     "type": "thinking"
+    },
+    {
+     "id": "toolu_0002",
+     "input": {
+      "file_path": "/work/project/calc.py"
+     },
+     "name": "view",
+     "type": "tool_use"
+    }
+   ],
+   "role": "assistant"
+  },
+  {
+   "content": [
+    {
+     "tool_use_id": "toolu_0002",
+     "content": [
+      {
+       "text": "def add(a, b):\n    return a + b\n",
+       "type": "text"
+      }
+     ],
+     "type": "tool_result"
+    }
+   ],
+   "role": "user"
+  },
+  {
+   "content": [
+    {
+     "signature": "c2ln",
+     "thinking": "The user wants a fix. I should look at the file first.",
+     "type": "thinking"
+    },
+    {
+     "id": "toolu_0003",
+     "input": {
+      "command": "ls -1",
+      "description": "A description in our own words."
+     },
+     "name": "bash",
+     "cache_control": {
+      "type": "ephemeral"
+     },
+     "type": "tool_use"
+    }
+   ],
+   "role": "assistant"
+  },
+  {
+   "content": [
+    {
+     "tool_use_id": "toolu_0003",
+     "cache_control": {
+      "type": "ephemeral"
+     },
+     "content": [
+      {
+       "text": "README.md\ncalc.py\n",
+       "type": "text"
+      }
+     ],
+     "type": "tool_result"
+    }
+   ],
+   "role": "user"
+  }
+ ],
+ "model": "qwen3-8b",
+ "system": [
+  {
+   "text": "You are a test assistant. This system text is our own.",
+   "cache_control": {
+    "type": "ephemeral"
+   },
+   "type": "text"
+  }
+ ],
+ "tool_choice": {
+  "disable_parallel_tool_use": false,
+  "type": "auto"
+ },
+ "tools": [
+  {
+   "input_schema": {
+    "properties": {
+     "auto_background_after": {
+      "description": "A description in our own words.",
+      "type": "integer"
+     },
+     "command": {
+      "description": "A description in our own words.",
+      "type": "string"
+     },
+     "description": {
+      "description": "A description in our own words.",
+      "type": "string"
+     },
+     "run_in_background": {
+      "description": "A description in our own words.",
+      "type": "boolean"
+     },
+     "working_dir": {
+      "description": "A description in our own words.",
+      "type": "string"
+     }
+    },
+    "required": [
+     "description",
+     "command"
+    ],
+    "type": "object"
+   },
+   "name": "bash",
+   "description": "A description in our own words."
+  },
+  {
+   "input_schema": {
+    "properties": {
+     "file_path": {
+      "description": "A description in our own words.",
+      "type": "string"
+     },
+     "new_string": {
+      "description": "A description in our own words.",
+      "type": "string"
+     },
+     "old_string": {
+      "description": "A description in our own words.",
+      "type": "string"
+     },
+     "replace_all": {
+      "description": "A description in our own words.",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "file_path",
+     "old_string",
+     "new_string"
+    ],
+    "type": "object"
+   },
+   "name": "edit",
+   "description": "A description in our own words."
+  },
+  {
+   "input_schema": {
+    "properties": {
+     "file_path": {
+      "description": "A description in our own words.",
+      "type": "string"
+     },
+     "limit": {
+      "description": "A description in our own words.",
+      "type": "integer"
+     },
+     "offset": {
+      "description": "A description in our own words.",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "file_path"
+    ],
+    "type": "object"
+   },
+   "name": "view",
+   "description": "A description in our own words."
+  }
+ ],
+ "stream": true
+}

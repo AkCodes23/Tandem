@@ -18,7 +18,7 @@ struct KvShape {
 
 impl KvShape {
     fn of(model: &LoadedModel) -> Self {
-        let pool_blocks = model.kv_manager.total_blocks();
+        let pool_blocks = model.kv_manager.ready_blocks();
         let layers = model.config.num_layers.max(1);
         Self {
             gpu: PlaneShape {

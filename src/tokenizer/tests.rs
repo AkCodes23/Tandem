@@ -129,6 +129,32 @@ fn a_character_cut_short_becomes_one_replacement_mark() {
 }
 
 #[test]
+fn only_the_qwen_vocabularies_join_a_letter_with_a_loose_accent() {
+    let (byte_to_unicode, _) = build_byte_unicode_tables();
+    for (style, joins) in [
+        (PreTokenizerStyle::Qwen2, true),
+        (PreTokenizerStyle::MiniCpm5, false),
+        (PreTokenizerStyle::Llama3, false),
+        (PreTokenizerStyle::Gpt2, false),
+    ] {
+        let mut tokens: Vec<String> = byte_to_unicode.iter().map(char::to_string).collect();
+        tokens.push("<|im_end|>".to_string());
+        let mut types = vec![TokenType::Normal; 256];
+        types.push(TokenType::Control);
+        let tok = Tokenizer::from_parts(
+            TokenizerKind::ByteLevelBpe, style, tokens, vec![], vec![], types, None, None, None, false, false, None,
+        )
+        .unwrap();
+        let (split, whole) = ("cafe\u{301}", "caf\u{e9}");
+        let expected = if joins { whole } else { split };
+        assert_eq!(tok.decode(&tok.encode_plain(split, true)), expected, "{style:?}");
+        let raw = tok.encode(&format!("{split}<|im_end|>\u{301}"), false);
+        assert_eq!(raw.iter().filter(|&&id| id == 256).count(), 1);
+        assert_eq!(tok.decode(&raw), format!("{expected}<|im_end|>\u{301}"), "{style:?}");
+    }
+}
+
+#[test]
 fn every_known_end_token_stops_generation() {
     let tok = Tokenizer::from_parts(
         TokenizerKind::ByteLevelBpe,

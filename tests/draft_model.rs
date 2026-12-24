@@ -46,7 +46,7 @@ fn load_target_with(kv_dtype: KvDType) -> Option<InferenceEngine> {
     let ctx = CudaContext::new(DeviceOrdinal(0)).expect("CUDA context");
     let model = LoadedModel::load_with_options(&ctx, &path, Some(CONTEXT_TOKENS), Some(WHOLE_CARD), kv_dtype, None).expect("target");
     assert!(!model.is_hybrid(), "the target must be on the GPU in full");
-    println!("arena {:.0} MiB, budget {:?}", model.arena.total_bytes() as f64 / 1048576.0, model.budget);
+    println!("arena {:.0} MiB, budget {:?}", model.planned_vram_bytes() as f64 / 1048576.0, model.budget);
     Some(InferenceEngine::new(ctx, model).expect("engine"))
 }
 
@@ -63,7 +63,7 @@ fn load_pair_with(context_tokens: usize, kv_dtype: KvDType) -> Option<InferenceE
     let draft = DraftModel::load(&ctx, &file, &model).expect("drafter");
     println!(
         "target {:.0} MiB, drafter {:.0} MiB",
-        model.arena.total_bytes() as f64 / 1048576.0,
+        model.planned_vram_bytes() as f64 / 1048576.0,
         draft.vram_bytes() as f64 / 1048576.0
     );
     Some(InferenceEngine::with_drafter(ctx, model, Some(draft), 0).expect("engine"))
@@ -433,7 +433,7 @@ fn a_drafter_left_out_of_the_plan_gets_only_what_the_plan_left() {
     let limit = Some(5_900 << 20);
     let model = LoadedModel::load_with_options(&ctx, &target, Some(CONTEXT_TOKENS), limit, KvDType::F16, None)
         .expect("target");
-    let left = model.budget.usable_bytes - model.arena.total_bytes();
+    let left = model.budget.usable_bytes - model.planned_vram_bytes();
     match DraftModel::load(&ctx, &file, &model) {
         Err(TandemError::OutOfVram { available_bytes, .. }) => assert_eq!(available_bytes, left),
         Err(other) => panic!("unexpected error: {other}"),

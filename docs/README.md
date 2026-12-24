@@ -1,6 +1,6 @@
 # Documentation
 
-These pages describe TANDEM v0.1.0, which is in development. If you are new, read them in this order.
+These pages describe TANDEM v0.2.0, which is in development. If you are new, read them in this order.
 
 | Page | Contents |
 |---|---|

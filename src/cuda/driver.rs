@@ -11,6 +11,37 @@ pub const CUDA_DRIVER_DLL: &str = "nvcuda.dll";
 
 pub const CUDA_SUCCESS: i32 = 0;
 pub const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+pub const CUDA_ERROR_NOT_READY: i32 = 600;
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: i32 = 1;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: i32 = 1;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: i32 = 3;
+pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: i32 = 0;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CuMemLocation {
+    pub kind: i32,
+    pub id: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CuMemAllocationProp {
+    pub kind: i32,
+    pub requested_handle_types: i32,
+    pub location: CuMemLocation,
+    pub win32_handle_meta_data: *mut c_void,
+    pub alloc_flags: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CuMemAccessDesc {
+    pub location: CuMemLocation,
+    pub flags: i32,
+}
+
+const _: () = assert!(size_of::<CuMemAllocationProp>() == 32 && size_of::<CuMemAccessDesc>() == 12);
 
 pub const CU_STREAM_DEFAULT: u32 = 0;
 pub const CU_STREAM_NON_BLOCKING: u32 = 1;
@@ -182,6 +213,19 @@ pub type CuMemGetInfoV2Fn =
     unsafe extern "system" fn(free: *mut usize, total: *mut usize) -> i32;
 pub type CuMemAllocV2Fn = unsafe extern "system" fn(dptr: *mut u64, bytesize: usize) -> i32;
 pub type CuMemFreeV2Fn = unsafe extern "system" fn(dptr: u64) -> i32;
+pub type CuMemAddressReserveFn =
+    unsafe extern "system" fn(ptr: *mut u64, size: usize, alignment: usize, addr: u64, flags: u64) -> i32;
+pub type CuMemAddressFreeFn = unsafe extern "system" fn(ptr: u64, size: usize) -> i32;
+pub type CuMemCreateFn =
+    unsafe extern "system" fn(handle: *mut u64, size: usize, prop: *const CuMemAllocationProp, flags: u64) -> i32;
+pub type CuMemReleaseFn = unsafe extern "system" fn(handle: u64) -> i32;
+pub type CuMemMapFn =
+    unsafe extern "system" fn(ptr: u64, size: usize, offset: usize, handle: u64, flags: u64) -> i32;
+pub type CuMemUnmapFn = unsafe extern "system" fn(ptr: u64, size: usize) -> i32;
+pub type CuMemSetAccessFn =
+    unsafe extern "system" fn(ptr: u64, size: usize, desc: *const CuMemAccessDesc, count: usize) -> i32;
+pub type CuMemGetAllocationGranularityFn =
+    unsafe extern "system" fn(granularity: *mut usize, prop: *const CuMemAllocationProp, option: i32) -> i32;
 pub type CuMemAllocHostV2Fn =
     unsafe extern "system" fn(pp: *mut *mut c_void, bytesize: usize) -> i32;
 pub type CuMemFreeHostFn = unsafe extern "system" fn(p: *mut c_void) -> i32;
@@ -289,6 +333,14 @@ pub struct CudaDriverApi {
     pub cu_mem_get_info_v2: CuMemGetInfoV2Fn,
     pub cu_mem_alloc_v2: CuMemAllocV2Fn,
     pub cu_mem_free_v2: CuMemFreeV2Fn,
+    pub cu_mem_address_reserve: CuMemAddressReserveFn,
+    pub cu_mem_address_free: CuMemAddressFreeFn,
+    pub cu_mem_create: CuMemCreateFn,
+    pub cu_mem_release: CuMemReleaseFn,
+    pub cu_mem_map: CuMemMapFn,
+    pub cu_mem_unmap: CuMemUnmapFn,
+    pub cu_mem_set_access: CuMemSetAccessFn,
+    pub cu_mem_get_allocation_granularity: CuMemGetAllocationGranularityFn,
     pub cu_mem_alloc_host_v2: CuMemAllocHostV2Fn,
     pub cu_mem_free_host: CuMemFreeHostFn,
     pub cu_memcpy_htod_v2: CuMemcpyHtoDV2Fn,
@@ -354,6 +406,14 @@ impl CudaDriverApi {
                 cu_mem_get_info_v2: lib.symbol(c"cuMemGetInfo_v2")?,
                 cu_mem_alloc_v2: lib.symbol(c"cuMemAlloc_v2")?,
                 cu_mem_free_v2: lib.symbol(c"cuMemFree_v2")?,
+                cu_mem_address_reserve: lib.symbol(c"cuMemAddressReserve")?,
+                cu_mem_address_free: lib.symbol(c"cuMemAddressFree")?,
+                cu_mem_create: lib.symbol(c"cuMemCreate")?,
+                cu_mem_release: lib.symbol(c"cuMemRelease")?,
+                cu_mem_map: lib.symbol(c"cuMemMap")?,
+                cu_mem_unmap: lib.symbol(c"cuMemUnmap")?,
+                cu_mem_set_access: lib.symbol(c"cuMemSetAccess")?,
+                cu_mem_get_allocation_granularity: lib.symbol(c"cuMemGetAllocationGranularity")?,
                 cu_mem_alloc_host_v2: lib.symbol(c"cuMemAllocHost_v2")?,
                 cu_mem_free_host: lib.symbol(c"cuMemFreeHost")?,
                 cu_memcpy_htod_v2: lib.symbol(c"cuMemcpyHtoD_v2")?,

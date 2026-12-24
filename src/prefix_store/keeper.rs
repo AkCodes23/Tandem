@@ -284,6 +284,7 @@ impl<T, P: BufferPool> PromptKeeper<T, P> {
         let (live_blocks, plans) = self.plan_restore(&restore.tokens, restore.since, kv, batcher)?;
         let end = plans.last()?.end_block();
         let hashes = PrefixChain::new(&restore.tokens).hashes;
+        kv.prepare(end - live_blocks);
         kv.allocate_sequence(restore.sequence, 0).ok()?;
         let claimed = hashes[..live_blocks]
             .iter()

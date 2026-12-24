@@ -5,8 +5,12 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Result, TandemError};
 use crate::kv_cache::{BlockId, BlockState, KV_BLOCK_SIZE, PagedKvManager};
-use crate::scheduler::admission::{AdmissionConfig, AdmissionController, AdmissionDecision};
+use crate::scheduler::admission::{AdmissionConfig, AdmissionController, AdmissionDecision, QueueLoad};
 
+mod share;
+mod shared_read;
+
+const ROOM_TO_BEGIN_TOKENS: usize = 1024;
 pub const DEFAULT_MAX_STEP_ROWS: usize = 256;
 /// Rows one forward pass may carry, mirroring `model::scratch::MAX_BATCH_ROWS`.
 pub const DEFAULT_IDLE_STEP_ROWS: usize = 640;
@@ -103,6 +107,7 @@ pub struct ScheduledRequest {
     pub submitted_at: Instant,
     admit_order: u64,
     was_preempted: bool,
+    generated_before_turn: usize,
     pending_prefix: Vec<PendingPrefix>,
 }
 
@@ -121,7 +126,23 @@ impl ScheduledRequest {
     }
 
     fn blocks_at_limit(&self) -> usize {
-        PagedKvManager::blocks_for_tokens(self.prompt_tokens.len() + self.max_tokens)
+        PagedKvManager::blocks_for_tokens(self.prompt_tokens.len().saturating_add(self.max_tokens))
+    }
+
+    fn blocks_to_begin(&self) -> usize {
+        let answer = self.tokens_left().min(ROOM_TO_BEGIN_TOKENS);
+        PagedKvManager::blocks_for_tokens(self.total_seq_len() + answer)
+    }
+
+    fn tokens_left(&self) -> usize {
+        self.max_tokens.saturating_sub(self.generated_tokens.len())
+    }
+
+    fn unread_tokens(&self) -> usize {
+        match self.status {
+            RequestStatus::Decoding => 0,
+            _ => self.total_seq_len().saturating_sub(self.prefilled_tokens),
+        }
     }
 
     fn token_at(&self, idx: usize) -> u32 {
@@ -353,42 +374,31 @@ impl ContinuousBatcher {
         deadline_ms: Option<u64>,
         kv_mgr: &PagedKvManager,
     ) -> std::result::Result<RequestId, AdmissionDecision> {
-        let est_hits = self.live_prefix_blocks(&prompt_tokens, prompt_tokens.len(), kv_mgr).len();
-        let queued_prefill_tokens: usize = self
-            .waiting
-            .iter()
-            .map(|r| r.total_seq_len().saturating_sub(r.prefilled_tokens))
-            .sum();
-
-        let decision = self.admission.evaluate(
-            self.waiting.len(),
-            queued_prefill_tokens,
-            prompt_tokens.len(),
+        let id = RequestId(self.next_req_id);
+        let req = ScheduledRequest {
+            id,
+            status: RequestStatus::Queued,
+            prompt_tokens,
+            generated_tokens: Vec::with_capacity(max_tokens.min(256)),
             max_tokens,
-            est_hits,
             deadline_ms,
-            kv_mgr,
-        );
+            prefix_hit_blocks: 0,
+            kv_blocks: Vec::new(),
+            prefilled_tokens: 0,
+            submitted_at: Instant::now(),
+            admit_order: 0,
+            was_preempted: false,
+            generated_before_turn: 0,
+            pending_prefix: Vec::new(),
+        };
+        let prompt_len = req.prompt_tokens.len();
+        let est_hits = self.live_prefix_blocks(&req.prompt_tokens, prompt_len, kv_mgr).len();
+        let load = self.load_ahead_of(&req, kv_mgr);
+        let decision = self.admission.evaluate(load, prompt_len, max_tokens, est_hits, deadline_ms, kv_mgr);
 
         match decision {
             AdmissionDecision::Admit { .. } => {
-                let id = RequestId(self.next_req_id);
                 self.next_req_id = self.next_req_id.wrapping_add(1);
-                let req = ScheduledRequest {
-                    id,
-                    status: RequestStatus::Queued,
-                    prompt_tokens,
-                    generated_tokens: Vec::with_capacity(max_tokens.min(256)),
-                    max_tokens,
-                    deadline_ms,
-                    prefix_hit_blocks: 0,
-                    kv_blocks: Vec::new(),
-                    prefilled_tokens: 0,
-                    submitted_at: Instant::now(),
-                    admit_order: 0,
-                    was_preempted: false,
-                    pending_prefix: Vec::new(),
-                };
                 self.waiting.push_back(req);
                 self.admitted += 1;
                 Ok(id)
@@ -423,21 +433,22 @@ impl ContinuousBatcher {
     /// Produces the next iteration-level scheduling plan:
     /// 1. Admits waiting requests up to `max_batch_size` when KV blocks allow.
     /// 2. Ensures KV slots for active decode requests; if `OutOfVram` occurs,
-    ///    preempts the most-recently-admitted active sequence by recompute.
+    ///    preempts by recompute the sequence over its share, or else the most-recently-admitted one.
     /// 3. Emits chunked prefill slices and single-token decode items.
     pub fn step_plan(&mut self, kv_mgr: &mut PagedKvManager) -> StepPlan {
         let mut plan = StepPlan::default();
 
         // Step 1: admit waiting requests if batch slots and KV capacity allow.
+        let mut next = 0;
         while self.active.len() < self.config.max_batch_size {
-            let Some(front) = self.waiting.front() else {
+            let Some(front) = self.waiting.get(next) else {
                 break;
             };
             let seq_len = front.total_seq_len();
             let total_blocks_needed = PagedKvManager::blocks_for_tokens(seq_len);
             if total_blocks_needed > kv_mgr.total_blocks() || seq_len > self.config.max_context {
                 // Impossible request. Drop it so it does not block the queue, and tell the client.
-                let mut failed = self.waiting.pop_front().expect("front checked");
+                let mut failed = self.waiting.remove(next).expect("index checked");
                 failed.status = RequestStatus::Failed;
                 plan.failed.push(FailedRequest {
                     req_id: failed.id,
@@ -449,11 +460,15 @@ impl ContinuousBatcher {
                 });
                 continue;
             }
+            if self.is_being_read_for(front, kv_mgr) {
+                next += 1;
+                continue;
+            }
             if self.blocks_to_start(front, kv_mgr) > kv_mgr.allocatable_blocks() {
                 break;
             }
 
-            let mut req = self.waiting.pop_front().expect("front checked");
+            let mut req = self.waiting.remove(next).expect("index checked");
             match self.allocate_prefill_kv(&mut req, kv_mgr) {
                 Ok(()) => {
                     req.admit_order = self.next_admit_order;
@@ -464,13 +479,15 @@ impl ContinuousBatcher {
                 Err(_) => {
                     // Atomic rollback already occurred inside allocate_prefill_kv.
                     req.status = RequestStatus::Queued;
-                    self.waiting.push_front(req);
+                    self.waiting.insert(next, req);
                     break;
                 }
             }
         }
 
-        // Step 2: ensure KV slots for active Decoding requests, preempting MRU on OOM.
+        plan.preempted.extend(self.make_room(kv_mgr));
+
+        // Step 2: ensure KV slots for active Decoding requests, preempting on OOM.
         let max_preemptions = self.active.len();
         let mut preempted_this_step = 0usize;
         let mut idx = 0usize;
@@ -492,10 +509,9 @@ impl ContinuousBatcher {
                     if preempted_this_step >= max_preemptions {
                         break;
                     }
-                    let Some(victim_idx) = self.select_preemption_victim() else {
+                    let Some((victim_idx, victim_id)) = self.evict_one(kv_mgr) else {
                         break;
                     };
-                    let victim_id = self.preempt_at(victim_idx, kv_mgr);
                     plan.preempted.push(victim_id);
                     preempted_this_step += 1;
                     if victim_idx < idx {
@@ -614,18 +630,31 @@ impl ContinuousBatcher {
         Ok(RequestStatus::Decoding)
     }
 
-    /// Marks an active request as failed and deterministically releases its KV blocks.
-    pub fn fail(&mut self, req_id: RequestId, kv_mgr: &mut PagedKvManager) -> bool {
-        if let Some(pos) = self.waiting.iter().position(|r| r.id == req_id) {
-            let _ = self.waiting.remove(pos);
-            return true;
+    pub fn fail(&mut self, req_id: RequestId, kv_mgr: &mut PagedKvManager) {
+        kv_mgr.withdraw_sequence(req_id.0);
+        self.drop_request(req_id, kv_mgr);
+    }
+
+    fn load_ahead_of(&self, req: &ScheduledRequest, kv_mgr: &PagedKvManager) -> QueueLoad {
+        QueueLoad {
+            waiting: self.waiting.len(),
+            unread_tokens: self.waiting.iter().chain(&self.active).map(ScheduledRequest::unread_tokens).sum(),
+            steps_to_start: self.steps_to_start(req, kv_mgr),
         }
-        if let Some(pos) = self.active.iter().position(|r| r.id == req_id) {
-            let req = self.active.remove(pos);
-            let _ = kv_mgr.release_sequence(req.id.0);
-            return true;
+    }
+
+    fn steps_to_start(&self, req: &ScheduledRequest, kv_mgr: &PagedKvManager) -> usize {
+        let mut slots: Vec<usize> = self.active.iter().map(ScheduledRequest::tokens_left).collect();
+        let blocks_ahead: usize = self.waiting.iter().map(ScheduledRequest::blocks_to_begin).sum();
+        if blocks_ahead + self.blocks_to_start(req, kv_mgr) <= kv_mgr.allocatable_blocks() {
+            slots.resize(self.config.max_batch_size, 0);
         }
-        false
+        for ahead in &self.waiting {
+            if let Some(first_free) = slots.iter_mut().min() {
+                *first_free += ahead.tokens_left();
+            }
+        }
+        slots.into_iter().min().unwrap_or(0)
     }
 
     /// Publishes the prefix blocks of `req_id` that prefill has now filled.
@@ -800,13 +829,6 @@ impl ContinuousBatcher {
             }
         }
 
-        // Only count prefix cache hit/miss stats on initial prompt admission,
-        // not when re-admitting a preempted sequence for recompute.
-        if !req.was_preempted {
-            self.prefix_hits += hit_blocks as u64;
-            self.prefix_misses += (full_prompt_blocks.min(cap).saturating_sub(hit_blocks)) as u64;
-        }
-
         // Phase 2: allocate remaining blocks for uncached prompt + any already-generated tokens.
         let total_blocks_needed = PagedKvManager::blocks_for_tokens(seq_len);
         for block_idx in hit_blocks..total_blocks_needed {
@@ -830,6 +852,11 @@ impl ContinuousBatcher {
             }
         }
 
+        if !req.was_preempted {
+            self.prefix_hits += hit_blocks as u64;
+            self.prefix_misses += (full_prompt_blocks.min(cap).saturating_sub(hit_blocks)) as u64;
+        }
+
         req.kv_blocks = kv_mgr
             .block_table(seq_id)
             .map(<[BlockId]>::to_vec)
@@ -840,23 +867,33 @@ impl ContinuousBatcher {
     }
 
     pub fn blocks_owed_since_before(&self, moment: Instant, kv_mgr: &PagedKvManager) -> usize {
-        let front = self.waiting.front().filter(|front| front.submitted_at < moment);
-        front.map_or(0, |front| self.blocks_to_start(front, kv_mgr))
+        let next = self.next_to_start(kv_mgr).filter(|next| next.submitted_at < moment);
+        next.map_or(0, |next| self.blocks_to_start(next, kv_mgr))
+    }
+
+    fn next_to_start(&self, kv_mgr: &PagedKvManager) -> Option<&ScheduledRequest> {
+        self.waiting.iter().find(|req| !self.is_being_read_for(req, kv_mgr))
     }
 
     fn blocks_to_start(&self, req: &ScheduledRequest, kv_mgr: &PagedKvManager) -> usize {
+        self.blocks_to_start_without(req, None, kv_mgr)
+    }
+
+    fn blocks_to_start_without(&self, req: &ScheduledRequest, gone: Option<usize>, kv_mgr: &PagedKvManager) -> usize {
+        let staying = || self.active.iter().enumerate().filter(|(at, _)| Some(*at) != gone).map(|(_, req)| req);
         let seq_len = req.total_seq_len();
         let shared = self
             .live_prefix_blocks(&req.prompt_tokens, seq_len, kv_mgr)
             .into_iter()
             .filter_map(|id| kv_mgr.block_meta(id))
             .filter(|meta| meta.state == BlockState::Active)
+            .filter(|meta| meta.ref_count > 1 || gone.is_none_or(|at| !self.active[at].kv_blocks.contains(&meta.id)))
             .count();
-        if self.active.is_empty() {
+        if staying().next().is_none() {
             return PagedKvManager::blocks_for_tokens(seq_len).saturating_sub(shared);
         }
-        let growing = self.active.iter().filter(|req| req.blocks_at_limit() > req.kv_blocks.len()).count();
-        req.blocks_at_limit().saturating_sub(shared) + growing
+        let growing = staying().filter(|req| req.blocks_at_limit() > req.kv_blocks.len()).count();
+        req.blocks_to_begin().saturating_sub(shared) + growing
     }
 
     fn select_preemption_victim(&self) -> Option<usize> {
@@ -877,12 +914,16 @@ impl ContinuousBatcher {
         victim.pending_prefix.clear();
         victim.status = RequestStatus::Preempted;
         victim.was_preempted = true;
+        victim.generated_before_turn = victim.generated_tokens.len();
         self.preemptions += 1;
         // Move back to front of waiting queue for recompute (`prompt_tokens + generated_tokens`).
         self.waiting.push_front(victim);
         victim_id
     }
 }
+
+#[cfg(test)]
+mod shared_read_tests;
 
 #[cfg(test)]
 mod tests {

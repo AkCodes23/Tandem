@@ -1,4 +1,9 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+#[cfg(test)]
+pub(crate) mod growth_tests;
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Debug;
+use std::time::{Duration, Instant};
 
 use crate::error::{Result, TandemError};
 use crate::tensor::DType;
@@ -98,18 +103,34 @@ pub struct ReleaseSummary {
     pub cached_total: usize,
 }
 
+pub trait BlockMemory: Debug {
+    fn hold(&mut self, blocks: usize) -> std::result::Result<(), String>;
+    fn ready_blocks(&self) -> usize;
+    fn mapped_bytes(&self) -> usize;
+}
+
+const PAUSE_AFTER_A_REFUSAL: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+struct Refusal {
+    reason: String,
+    at: Instant,
+}
+
 #[derive(Debug)]
 pub struct PagedKvManager {
     config: KvConfig,
     bytes_per_block: usize,
     blocks: Vec<KvBlockMeta>,
-    free_list: VecDeque<BlockId>,
+    free_list: BTreeSet<BlockId>,
     // Ordered by (last_used_step, block_id) for exact O(log N) LRU eviction.
     cached_lru: BTreeSet<(u64, u32)>,
     prefix_index: HashMap<u64, BlockId>,
     sequences: HashMap<u64, Vec<BlockId>>,
     active_block_count: usize,
     step_counter: u64,
+    memory: Option<Box<dyn BlockMemory + Send>>,
+    refusal: Option<Refusal>,
 }
 
 impl PagedKvManager {
@@ -123,7 +144,7 @@ impl PagedKvManager {
         }
 
         let mut blocks = Vec::with_capacity(total_blocks);
-        let mut free_list = VecDeque::with_capacity(total_blocks);
+        let mut free_list = BTreeSet::new();
         for i in 0..total_blocks {
             let id = BlockId(i as u32);
             blocks.push(KvBlockMeta {
@@ -133,7 +154,7 @@ impl PagedKvManager {
                 last_used_step: 0,
                 state: BlockState::Free,
             });
-            free_list.push_back(id);
+            free_list.insert(id);
         }
 
         Ok(Self {
@@ -146,7 +167,25 @@ impl PagedKvManager {
             sequences: HashMap::new(),
             active_block_count: 0,
             step_counter: 0,
+            memory: None,
+            refusal: None,
         })
+    }
+
+    pub fn backed_by(self, memory: Box<dyn BlockMemory + Send>) -> Self {
+        Self { memory: Some(memory), ..self }
+    }
+
+    pub fn ready_blocks(&self) -> usize {
+        self.memory.as_ref().map_or(self.blocks.len(), |memory| memory.ready_blocks())
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        self.memory.as_ref().map_or(0, |memory| memory.mapped_bytes())
+    }
+
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_ref().map(|refusal| refusal.reason.as_str())
     }
 
     pub fn from_vram_budget(config: KvConfig, vram_bytes: usize) -> Result<Self> {
@@ -171,7 +210,7 @@ impl PagedKvManager {
     }
 
     pub fn free_blocks(&self) -> usize {
-        self.free_list.len()
+        self.allocatable_blocks() - self.cached_lru.len()
     }
 
     pub fn cached_blocks(&self) -> usize {
@@ -182,8 +221,33 @@ impl PagedKvManager {
         self.active_block_count
     }
 
+    pub fn usable_blocks(&self) -> usize {
+        if self.refusal.is_some() { self.ready_blocks() } else { self.blocks.len() }
+    }
+
     pub fn allocatable_blocks(&self) -> usize {
-        self.free_list.len() + self.cached_lru.len()
+        self.usable_blocks() - self.active_block_count
+    }
+
+    pub fn prepare(&mut self, blocks: usize) {
+        let is_too_soon = self.refusal.as_ref().is_some_and(|refusal| refusal.at.elapsed() < PAUSE_AFTER_A_REFUSAL);
+        if !is_too_soon {
+            let taken = self.active_block_count + self.cached_lru.len();
+            self.grow_to(taken + blocks);
+        }
+    }
+
+    pub fn grow_to(&mut self, blocks: usize) -> bool {
+        let wanted = blocks.min(self.blocks.len());
+        while self.ready_blocks() < wanted {
+            let next = self.ready_blocks() + 1;
+            let grown = self.memory.as_mut().map_or(Ok(()), |memory| memory.hold(next));
+            self.refusal = grown.err().map(|reason| Refusal { reason, at: Instant::now() });
+            if self.refusal.is_some() {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn active_sequences(&self) -> usize {
@@ -216,8 +280,15 @@ impl PagedKvManager {
 
         let mut table = Vec::with_capacity(needed);
         for _ in 0..needed {
-            let block_id = self.acquire_block()?;
-            table.push(block_id);
+            match self.acquire_block() {
+                Ok(block_id) => table.push(block_id),
+                Err(refused) => {
+                    for block_id in table.into_iter().rev() {
+                        self.drop_reference(block_id);
+                    }
+                    return Err(refused);
+                }
+            }
         }
 
         self.sequences.insert(seq_id, table.clone());
@@ -392,11 +463,8 @@ impl PagedKvManager {
             ));
         }
 
-        if let Some(tail) = partial
-            && let Some(hash) = self.blocks[tail.0 as usize].prefix_hash.take()
-            && self.prefix_index.get(&hash) == Some(&tail)
-        {
-            self.prefix_index.remove(&hash);
+        if let Some(tail) = partial {
+            self.forget_prefix(tail);
         }
         let dropped = self.sequences.get_mut(&seq_id).expect("checked above").split_off(keep);
         let released = dropped.len();
@@ -404,6 +472,20 @@ impl PagedKvManager {
             self.drop_reference(block_id);
         }
         Ok(released)
+    }
+
+    pub fn withdraw_sequence(&mut self, seq_id: u64) {
+        for block_id in self.block_table(seq_id).unwrap_or_default().to_vec() {
+            self.forget_prefix(block_id);
+        }
+    }
+
+    fn forget_prefix(&mut self, block_id: BlockId) {
+        if let Some(hash) = self.blocks[block_id.0 as usize].prefix_hash.take()
+            && self.prefix_index.get(&hash) == Some(&block_id)
+        {
+            self.prefix_index.remove(&hash);
+        }
     }
 
     fn drop_reference(&mut self, block_id: BlockId) -> BlockState {
@@ -421,7 +503,7 @@ impl PagedKvManager {
             self.cached_lru.insert((step, block_id.0));
         } else {
             meta.state = BlockState::Free;
-            self.free_list.push_back(block_id);
+            self.free_list.insert(block_id);
         }
         meta.state
     }
@@ -441,13 +523,9 @@ impl PagedKvManager {
             return false;
         };
         self.cached_lru.remove(&(meta.last_used_step, id.0));
-        if let Some(hash) = meta.prefix_hash.take()
-            && self.prefix_index.get(&hash) == Some(&id)
-        {
-            self.prefix_index.remove(&hash);
-        }
         meta.state = BlockState::Free;
-        self.free_list.push_back(id);
+        self.forget_prefix(id);
+        self.free_list.insert(id);
         true
     }
 
@@ -473,40 +551,34 @@ impl PagedKvManager {
     }
 
     fn acquire_block(&mut self) -> Result<BlockId> {
+        let lowest = self.free_list.first().map(|id| id.0 as usize);
+        let has_room = match lowest {
+            Some(id) if self.refusal.is_none() => self.grow_to(id + 1),
+            _ => true,
+        };
+        let block_id = if has_room { self.take_free_block().or_else(|| self.evict_oldest_cached()) } else { None };
+        let Some(block_id) = block_id else {
+            return Err(TandemError::OutOfVram { requested_bytes: self.bytes_per_block, available_bytes: 0 });
+        };
         let step = self.next_step();
-        if let Some(block_id) = self.free_list.pop_front() {
-            let meta = &mut self.blocks[block_id.0 as usize];
-            debug_assert_eq!(meta.state, BlockState::Free);
-            meta.state = BlockState::Active;
-            meta.ref_count = 1;
-            meta.prefix_hash = None;
-            meta.last_used_step = step;
-            self.active_block_count += 1;
-            return Ok(block_id);
-        }
+        let meta = &mut self.blocks[block_id.0 as usize];
+        debug_assert_eq!((meta.state, meta.ref_count), (BlockState::Free, 0));
+        meta.state = BlockState::Active;
+        meta.ref_count = 1;
+        meta.last_used_step = step;
+        self.active_block_count += 1;
+        Ok(block_id)
+    }
 
-        // Evict the least-recently-used zero-ref cached block.
-        if let Some((_old_step, raw_id)) = self.cached_lru.pop_first() {
-            let block_id = BlockId(raw_id);
-            let meta = &mut self.blocks[raw_id as usize];
-            debug_assert_eq!(meta.state, BlockState::Cached);
-            debug_assert_eq!(meta.ref_count, 0);
-            if let Some(old_hash) = meta.prefix_hash.take()
-                && self.prefix_index.get(&old_hash) == Some(&block_id)
-            {
-                self.prefix_index.remove(&old_hash);
-            }
-            meta.state = BlockState::Active;
-            meta.ref_count = 1;
-            meta.last_used_step = step;
-            self.active_block_count += 1;
-            return Ok(block_id);
-        }
+    fn take_free_block(&mut self) -> Option<BlockId> {
+        let ready = self.ready_blocks();
+        self.free_list.first().is_some_and(|id| (id.0 as usize) < ready).then(|| self.free_list.pop_first())?
+    }
 
-        Err(TandemError::OutOfVram {
-            requested_bytes: self.bytes_per_block,
-            available_bytes: 0,
-        })
+    fn evict_oldest_cached(&mut self) -> Option<BlockId> {
+        let &(_, oldest) = self.cached_lru.first()?;
+        self.free_cached_block(BlockId(oldest));
+        self.free_list.take(&BlockId(oldest))
     }
 }
 
@@ -591,6 +663,31 @@ mod tests {
         assert_eq!(mgr.active_blocks(), 0);
         assert_eq!(mgr.free_blocks(), 4);
         assert_eq!(mgr.active_sequences(), 0);
+    }
+
+    #[test]
+    fn free_blocks_are_handed_out_lowest_id_first() {
+        let mut mgr = PagedKvManager::new(llama8b_fp16_config(), 8).unwrap();
+        let ids = |blocks: Vec<BlockId>| blocks.into_iter().map(|block| block.0).collect::<Vec<_>>();
+        assert_eq!(ids(mgr.allocate_sequence(1, 32).unwrap()), [0, 1]);
+        assert_eq!(ids(mgr.allocate_sequence(2, 32).unwrap()), [2, 3]);
+        mgr.release_sequence(1).unwrap();
+        assert_eq!(ids(mgr.allocate_sequence(3, 48).unwrap()), [0, 1, 4]);
+        mgr.truncate_sequence(2, 16).unwrap();
+        assert_eq!(ids(mgr.allocate_sequence(4, 32).unwrap()), [3, 5]);
+    }
+
+    #[test]
+    fn cached_prefixes_are_dropped_before_a_request_is_told_nothing_is_left() {
+        let mut mgr = PagedKvManager::new(llama8b_fp16_config(), 4).unwrap();
+        for (at, block) in mgr.allocate_sequence(1, 48).unwrap().into_iter().enumerate() {
+            mgr.register_prefix_hash(block, 7 + at as u64).unwrap();
+        }
+        mgr.release_sequence(1).unwrap();
+        assert_eq!((mgr.free_blocks(), mgr.cached_blocks()), (1, 3));
+        assert_eq!(mgr.allocate_sequence(2, 64).unwrap().len(), 4);
+        assert_eq!((mgr.free_blocks(), mgr.cached_blocks()), (0, 0));
+        assert!(matches!(mgr.append_token_slot(2, 65), Err(TandemError::OutOfVram { .. })));
     }
 
     #[test]

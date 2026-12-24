@@ -13,9 +13,9 @@ To build and use it, read [GETTING_STARTED.md](GETTING_STARTED.md). For speed, r
 
 ## The path of a request
 
-1. **HTTP.** `src/server/http.rs` accepts the connection. One connection carries one request. `wire.rs` checks the size, the source and the API key. `request.rs` checks every field it knows.
+1. **HTTP.** `src/server/http.rs` accepts the connection. One connection carries one request. `wire.rs` checks the size, the source and the API key. `request.rs` checks every field it knows. `src/server/agents` translates the Responses and Messages APIs into the same request, so the engine treats them alike.
 2. **Hand over.** The connection thread sends the request to the engine thread through a channel, then waits for events.
-3. **Admission.** The engine thread turns the messages into tokens. It refuses a request that cannot fit the context, finds the queue full, or is not expected to finish within its time limit. The estimate assumes that the answer uses all of `max_tokens`.
+3. **Admission.** The engine thread turns the messages into tokens. For Qwen3 and MiniCPM5 it leaves out the thinking of earlier answers, and it switches thinking off when the output limit is under 3072 tokens. It refuses a prompt that leaves no room for an answer, and a request that finds the queue full. If the request sets its own `deadline_ms`, it must also be expected to finish in that time. This estimate counts the answers that hold every slot and assumes that each answer uses all of its `max_tokens`. Without `deadline_ms` only the first token must be expected within the server's limit.
 4. **Schedule.** `src/scheduler/batcher.rs` decides which tokens go into the next pass.
 5. **Pass.** The model computes all chosen tokens of all users in one run. This page calls such a run a pass.
 6. **Sample.** The engine picks the next token of each user from the result. A greedy choice is made on the GPU, so the full list of scores does not have to be copied to main memory.
@@ -65,9 +65,27 @@ The KV cache holds what the model computed for earlier tokens. It is cut into bl
 
 **Prefix sharing.** Each full block gets a hash of its tokens and of the block before it. A new request looks for its prompt block by block and reuses what it finds. The tokens are compared as well, so two prompts with the same hash are not mixed up. Several users can share a block. Finished answers stay in the cache too, so a follow-up question can reuse them.
 
-**Formats.** `fp16` stores 16-bit numbers. `q8_0` stores 8-bit numbers and is less exact. With `auto`, TANDEM uses 16 bits and changes to 8 bits only when that puts more layers on the GPU. The KV cache of the CPU layers always uses 16 bits.
+**Reading a shared prompt once.** When another request is still reading the same start of 64 tokens or more, the new one waits for those blocks instead of reading them again.
 
-**When the cache is full.** Blocks that no user needs are dropped first, the least recently used ones before the others. If that is not enough, the request that was admitted last is stopped and put back at the front of the queue. Its tokens are computed again later, so the client waits and gets no error. While others are active, a new request starts only when its whole answer would fit, so this is rare.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/shared-reading-dark.svg">
+  <img src="images/shared-reading-light.svg" alt="Diagram over time for four users who send the same long text. Version 0.1.0 reads the text four times, one user after another, and the last answer starts after 3.2 seconds. Version 0.2.0 reads it once while the others wait. Then each user's own question is read, and all answers start after 1.2 seconds." width="880">
+</picture>
+
+**A cache that grows.** TANDEM reserves the addresses of the whole cache when it starts, and memory for the first 4,096 tokens. The rest gets memory in pieces of 2 MiB when requests need it. Until then other programs can use it. If the driver refuses more memory, the requests share the blocks that exist, and TANDEM tries again at most once a second.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/growing-cache-dark.svg">
+  <img src="images/growing-cache-light.svg" alt="Diagram of GPU memory with Qwen3-8B. At the start only the first 4,096 tokens of the KV cache have memory and 1.4 GiB stay free. The cache grows with the chats until it is full at about 25,000 tokens." width="880">
+</picture>
+
+**A context that does not fit.** If the whole context does not fit beside the model on the GPU, TANDEM shortens the context to what fits, down to half of `--ctx`. A layer on the CPU would slow down every token, and most chats never use the whole context. `--full-context` keeps the context and moves layers to the CPU instead.
+
+**Formats.** `fp16` stores 16-bit numbers. `q8_0` stores 8-bit numbers and is less exact. Before rounding to 8 bits, TANDEM rotates the keys and queries of each head with a Hadamard matrix. This spreads large single values over many others, so rounding loses less. The rotation does not change the attention scores. With `auto`, TANDEM uses 16 bits and changes to 8 bits only when that puts more layers on the GPU or, for a shortened context, keeps more of it. The KV cache of the CPU layers always uses 16 bits.
+
+**When the cache is full.** Blocks that no user needs are dropped first, the least recently used ones before the others. If that is not enough, one request stops and its tokens are computed again later. Its client waits and gets no error. A request that holds more than half of the cache stops first, otherwise the one that was admitted last. While others are active, a new request starts only when its prompt and the next 1024 tokens fit, so this is rare.
+
+**Taking turns.** When a request waits for room and another one holds more than half of the cache, the large one pauses if the waiting one can then start. Before that it writes at least 128 new tokens, or 512 when the waiting one is large too, and at least one for each cache block it would lose. So reading its text again costs less time than the turn gave. It goes to the back of the queue and continues later with the same text.
 
 ## Drafting
 
@@ -80,7 +98,7 @@ Checking several tokens in one pass costs less than running one pass for each. T
 
 **Two sources of drafts.**
 
-- *The chat.* `src/speculative.rs` looks for an earlier place where the last tokens also appeared, and proposes what came after it. It helps when an answer repeats text, as in edits and quotes.
+- *The chat.* `src/speculative.rs` looks for an earlier place where the last token also appeared, and proposes what came after it. Longer matches go first. It helps when an answer repeats text, as in edits and quotes.
 - *A drafter.* `--draft-model` loads a DFlash2 model that was trained for one main model. It proposes a block of tokens in one pass. If the end of the block matches earlier text, a copy of that text can extend it.
 
 **How many tokens are sent.** Drafts from the chat have 1, 3, 7 or 15 tokens. With a drafter and a single user, a copy can have 23. The engine tracks how often drafted tokens were right. With a drafter it also measures what passes cost. Without one it uses fixed estimates. It picks the length with the best expected gain, or drafts nothing. The drafter needs the whole main model on the GPU.
@@ -102,7 +120,7 @@ There is one exception. Passes with different numbers of rows can use different 
 
 **Long prompts run on the GPU.** When a pass has 48 rows or more, TANDEM copies the weights of the CPU layers to the GPU and computes there. Two slots take turns, so one layer is copied while another is computed. Later layers overwrite earlier ones. With fewer rows, the CPU computes those layers. What counts is the number of rows in one pass, not the length of the prompt. If the slots do not fit in GPU memory, the CPU computes its layers for every pass.
 
-**CPU kernels.** `src/cpu` picks the best level the processor offers: AVX-512 (F, BW, VL and VNNI), then AVX2 with FMA and F16C, then plain Rust. The thread pool uses half of the logical processors, at most 16.
+**CPU kernels.** `src/cpu` picks the best level the processor offers: AVX-512 (F, BW, VL and VNNI), then AVX2 with FMA and F16C, then plain Rust. For passes with two or more rows the AVX-512 kernel reads the 4-bit weights as they are packed, without unpacking them for each row. The thread pool uses half of the logical processors, at most 16.
 
 ## Reading ahead
 
@@ -111,7 +129,7 @@ There is one exception. Passes with different numbers of rows can use different 
   <img src="images/reading-ahead-light.svg" alt="Timeline. After an answer ends, TANDEM reads it again in the form the next question will contain, so only the new text is left when the question arrives." width="880">
 </picture>
 
-Some chat formats remove the model's thinking from earlier answers. The cached answer then does not match the next prompt. When nobody is waiting, TANDEM writes the finished answer in the form the next prompt will contain and reads it into free cache blocks. The next question then has less left to compute.
+The chat formats of Qwen3 and MiniCPM5 remove the model's thinking from earlier answers. The cached answer then does not match the next prompt. When nobody is waiting, TANDEM writes the finished answer in the form the next prompt will contain and reads it into free cache blocks. The next question then has less left to compute.
 
 The engine keeps up to 8 finished chats for this and starts with the newest. The passes have at most 128 rows, so a new request waits for one short pass at most. TANDEM does not read ahead for split models or raw `prompt` requests.
 
@@ -124,7 +142,7 @@ The engine keeps up to 8 finished chats for this and starts with the newest. The
 | Pinned main memory used for loading | at most 128 MiB |
 | Main memory that must stay free when layers or the token table go there | 1 GiB, plus 256 MiB for the program |
 
-The engine reads the free memory when it loads the model. The weights, the cache and the working buffers of the main model live in one GPU allocation, the arena in `src/memory/vram_arena.rs`. Its size does not change while the server runs. If the CPU layers do not fit under the main memory rule, loading stops with an error. Windows would otherwise move weights to the page file.
+The engine reads the free memory when it loads the model. The weights and the working buffers of the main model live in one GPU allocation, the arena in `src/memory/vram_arena.rs`. The KV cache has its own range of addresses in `src/memory/growing_kv.rs`. It takes GPU memory in pieces of 2 MiB when requests need it, and the addresses never move. If the CPU layers do not fit under the main memory rule, loading stops with an error. Windows would otherwise move weights to the page file.
 
 ## Saved prompts on disk
 
@@ -151,6 +169,7 @@ A schema in `response_format`, and a tool marked `strict`, must be followed exac
 |---|---|
 | `src/main.rs` | Command line, start of the server |
 | `src/server` | HTTP, request checks, chat formats, tools, the engine loop, reading ahead |
+| `src/server/agents` | The Responses and Messages APIs |
 | `src/scheduler` | Admission, batching, preemption |
 | `src/model` | Model settings, loading, the split between GPU and CPU, the pass, copying of layers to the GPU |
 | `src/model/dflash` | The DFlash2 drafter |
@@ -159,7 +178,7 @@ A schema in `response_format`, and a tool marked `strict`, must be followed exac
 | `src/cuda` | Driver functions, contexts, buffers, streams, recorded graphs, the kernel compiler |
 | `src/cpu` | Matrix kernels for the CPU and the thread pool |
 | `src/kv_cache.rs` | Cache blocks, prefix sharing, eviction |
-| `src/memory` | Memory budgets, the GPU arena, pinned memory, the layer split |
+| `src/memory` | Memory budgets, the GPU arena, the growing KV cache, pinned memory, the layer split |
 | `src/speculative`, `src/speculative.rs` | Drafts copied from the chat, choice of the draft length |
 | `src/sampler.rs` | Temperature, top-k, top-p, repeat penalty |
 | `src/grammar` | JSON schemas and the tokens they allow |
@@ -188,10 +207,11 @@ There is also `unsafe` code for CPU vector instructions, which run only after a 
 | Kind | Where | Needs |
 |---|---|---|
 | Unit tests | inside `src` | Most need nothing. Those in `src/cuda` and `src/memory`, and a few others, need the GPU. The vocabulary test in `src/grammar` needs a model file |
-| Scheduler, cache and HTTP | `serve_loop`, `serving_stress`, `server_api`, `kv_truncate` | Nothing. They use a fake engine or no engine |
+| Scheduler, cache and HTTP | `serve_loop`, `serving_stress`, `server_api`, `agent_endpoints`, `kv_truncate` | Nothing. They use a fake engine or no engine |
 | CPU kernels | `cpu_batched_gemm`, `cpu_quantize` | Nothing |
 | Chat formats and reading ahead | `chat_template`, `next_turn` | Model files, no GPU |
 | GPU kernels against CPU references | `attention_ops`, `batched_ops`, `fused_heads` | The GPU |
+| GPU memory that grows | `growing_kv` | The GPU and model files |
 | GPU kernels against PyTorch | `numerical_ops` | The GPU, and reference files from `scripts/gen_torch_refs.py` |
 | Whole engine | `batched_engine`, `cpu_gpu_parity`, `e2e_parity`, `draft_model`, `speculative_parity`, `prompt_store`, `serve_e2e_gpu`, `vram_limit`, `token_table`, `greedy_token`, `gguf_tokenizer_parity` | The GPU and model files |
 | Timing runs, marked `#[ignore]` | `cpu_gemm_bench`, `speculative_cost`, parts of others | An idle machine. Most need the GPU and model files |

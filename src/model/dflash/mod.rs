@@ -231,7 +231,7 @@ impl DraftModel {
         let config = file.config.clone();
         let sizes = Sizes::of(file, kv_blocks)?;
         let planned = &target.budget;
-        let left = planned.usable_bytes.saturating_sub(target.arena.total_bytes());
+        let left = planned.usable_bytes.saturating_sub(target.planned_vram_bytes());
         let budget =
             VramBudget::compute(left, planned.live_total_bytes, required, RESERVE_HELD_BY_THE_MAIN_MODEL)?;
         let mut arena = VramArena::new(ctx, &budget, sizes.weights, sizes.kv, sizes.scratch)?;

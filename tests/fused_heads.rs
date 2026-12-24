@@ -1,6 +1,6 @@
 use tandem::cpu::f16_to_f32;
 use tandem::cuda::DeviceBuffer;
-use tandem::ops::{FusedOps, HeadKvOut, HeadProjection, HeadShape, KvTables, Rope, RopeLayout};
+use tandem::ops::{AttentionOps, FusedOps, HeadKvOut, HeadProjection, HeadShape, KvTables, Rope, RopeLayout};
 use tandem::{CudaContext, DeviceOrdinal};
 
 const BLOCK_SLOTS: usize = 16;
@@ -88,17 +88,39 @@ impl Case {
         out
     }
 
-    fn expected(&self, inputs: &Inputs) -> Expected {
+    fn spread(&self, head: &[f32]) -> Vec<f32> {
+        let group = self.head_dim & self.head_dim.wrapping_neg();
+        let mut out = head.to_vec();
+        for chunk in out.chunks_exact_mut(group) {
+            let mut len = 1;
+            while len < group {
+                for first in (0..group).step_by(2 * len) {
+                    for i in first..first + len {
+                        let (a, b) = (chunk[i], chunk[i + len]);
+                        chunk[i] = a + b;
+                        chunk[i + len] = a - b;
+                    }
+                }
+                len *= 2;
+            }
+            let norm = 1.0 / (group as f32).sqrt();
+            chunk.iter_mut().for_each(|v| *v *= norm);
+        }
+        out
+    }
+
+    fn expected(&self, inputs: &Inputs, spread: bool) -> Expected {
         let mut out = Expected { q: Vec::new(), k: Vec::new(), v: Vec::new() };
+        let maybe = |head: Vec<f32>| if spread { self.spread(&head) } else { head };
         for row in 0..self.rows {
             let position = inputs.positions[row];
             for head in 0..self.q_heads {
                 let q = self.head(inputs, row, head, Some(&inputs.q_norm));
-                out.q.extend(self.rotate(&q, position));
+                out.q.extend(maybe(self.rotate(&q, position)));
             }
             for head in 0..self.kv_heads {
                 let k = self.head(inputs, row, self.q_heads + head, Some(&inputs.k_norm));
-                out.k.extend(self.rotate(&k, position));
+                out.k.extend(maybe(self.rotate(&k, position)));
                 out.v.extend(self.head(inputs, row, self.q_heads + self.kv_heads + head, None));
             }
         }
@@ -236,7 +258,7 @@ fn heads_reach_the_cache_slot_of_their_row_and_nothing_else_changes() {
     let (ctx, fused) = setup();
     for case in cases() {
         let inputs = case.inputs();
-        let want = case.expected(&inputs);
+        let want = case.expected(&inputs, false);
         let got = run(&ctx, &fused, &case, &inputs, true);
         assert_close("q", &case, &halves(&got.q), &want.q);
 
@@ -263,7 +285,7 @@ fn heads_reach_row_buffers_for_the_quantized_cache() {
     let (ctx, fused) = setup();
     for case in cases() {
         let inputs = case.inputs();
-        let want = case.expected(&inputs);
+        let want = case.expected(&inputs, true);
         let got = run(&ctx, &fused, &case, &inputs, false);
         assert_close("q", &case, &halves(&got.q), &want.q);
         assert_close("k", &case, &floats(&got.k), &want.k);
@@ -285,6 +307,141 @@ fn a_row_without_a_cache_block_writes_no_keys_or_values() {
     };
     let inputs = Inputs { tables: vec![-1; TABLE_LEN], ..case.inputs() };
     let got = run(&ctx, &fused, &case, &inputs, true);
-    assert_close("q", &case, &halves(&got.q), &case.expected(&inputs).q);
+    assert_close("q", &case, &halves(&got.q), &case.expected(&inputs, false).q);
     assert!(got.k.iter().chain(&got.v).all(|&b| b == UNTOUCHED));
+}
+
+const SPREAD_HEADS: usize = 2;
+const SPREAD_DIM: usize = 128;
+const SPREAD_LEN: usize = 19;
+const OUTLIER: f32 = 100.0;
+
+fn spread_case() -> Case {
+    Case {
+        q_heads: SPREAD_HEADS,
+        kv_heads: SPREAD_HEADS,
+        head_dim: SPREAD_DIM,
+        layout: RopeLayout::NeoX,
+        bias: false,
+        norm: false,
+        rows: 1,
+    }
+}
+
+fn spread_inputs(case: &Case, position: u32) -> Inputs {
+    let mut inputs = case.inputs();
+    inputs.positions = vec![position];
+    inputs.heads = (0..case.row_len())
+        .map(|i| {
+            let base = ((i + position as usize * 7) as f32 * 0.29).sin() * 1.1;
+            let key = i >= SPREAD_HEADS * SPREAD_DIM && i < 2 * SPREAD_HEADS * SPREAD_DIM;
+            if key && i % SPREAD_DIM == 11 { base + OUTLIER } else { base }
+        })
+        .collect();
+    inputs
+}
+
+fn quantize_q8_0(values: &[f32]) -> Vec<f32> {
+    values
+        .chunks_exact(32)
+        .flat_map(|block| {
+            let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            let back = f16_to_f32(tandem::cpu::f32_to_f16(d));
+            block.iter().map(|v| back * (v * id).round_ties_even().clamp(-127.0, 127.0)).collect::<Vec<f32>>()
+        })
+        .collect()
+}
+
+fn attend(case: &Case, q: &[f32], keys: &[Vec<f32>], values: &[Vec<f32>]) -> Vec<f32> {
+    let scale = 1.0 / (case.head_dim as f32).sqrt();
+    let mut out = vec![0.0f32; case.q_heads * case.head_dim];
+    for head in 0..case.q_heads {
+        let at = head * case.head_dim;
+        let qh = &q[at..at + case.head_dim];
+        let scores: Vec<f32> = (0..keys.len())
+            .map(|p| scale * qh.iter().zip(&keys[p][at..]).map(|(a, b)| a * b).sum::<f32>())
+            .collect();
+        let max = scores.iter().copied().fold(f32::MIN, f32::max);
+        let weights: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+        let total: f32 = weights.iter().sum();
+        for (p, w) in weights.iter().enumerate() {
+            for d in 0..case.head_dim {
+                out[at + d] += w / total * values[p][at + d];
+            }
+        }
+    }
+    out
+}
+
+fn distance(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()
+}
+
+#[test]
+fn a_rotated_quantized_cache_reads_back_closer_to_plain_attention_than_an_unrotated_one() {
+    let (ctx, fused) = setup();
+    let attn = AttentionOps::new(&ctx).unwrap();
+    let stream = ctx.create_stream().unwrap();
+    let case = spread_case();
+    let kv_len = case.kv_heads * case.head_dim;
+    let q_len = case.q_heads * case.head_dim;
+    let cache_bytes = PHYSICAL_BLOCKS * case.kv_heads * BLOCK_SLOTS * (case.head_dim / 32) * 34;
+
+    let k_cache = untouched(&ctx, cache_bytes);
+    let v_cache = untouched(&ctx, cache_bytes);
+    let tables = upload(&ctx, &[3i32, 1, 0, 2], i32::to_le_bytes);
+    let (mut plain_k, mut plain_v, mut coarse_k) = (Vec::new(), Vec::new(), Vec::new());
+    let mut spread_k = Vec::new();
+    let mut plain_q = Vec::new();
+    let mut spread_q = Vec::new();
+
+    for position in 0..SPREAD_LEN as u32 {
+        let inputs = spread_inputs(&case, position);
+        let plain = case.expected(&inputs, false);
+        let turned = case.expected(&inputs, true);
+        plain_q = plain.q.clone();
+        spread_q = turned.q.iter().map(|&v| f16_to_f32(tandem::cpu::f32_to_f16(v))).collect();
+        plain_k.push(plain.k.clone());
+        spread_k.push(quantize_q8_0(&turned.k));
+        plain_v.push(plain.v.clone());
+        coarse_k.push(quantize_q8_0(&plain.k));
+
+        let got = run(&ctx, &fused, &case, &inputs, false);
+        let rows = upload(&ctx, &floats(&got.k), f32::to_le_bytes);
+        let values = upload(&ctx, &floats(&got.v), f32::to_le_bytes);
+        let at = upload(&ctx, &[position as i32], i32::to_le_bytes);
+        attn.kv_cache_write_q8_0(
+            &stream, rows.ptr(), values.ptr(), k_cache.ptr(), v_cache.ptr(),
+            KvTables::single(tables.ptr()), at.ptr(), case.kv_heads as i32, case.head_dim as i32,
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(floats(&got.k).len(), kv_len);
+    }
+
+    let last = spread_inputs(&case, SPREAD_LEN as u32 - 1);
+    let spread = run(&ctx, &fused, &case, &last, false);
+    let q = upload(&ctx, &halves(&spread.q), |v: f32| tandem::cpu::f32_to_f16(v).to_le_bytes());
+    let seq_len = upload(&ctx, &[SPREAD_LEN as i32], i32::to_le_bytes);
+    let out = untouched(&ctx, q_len * 2);
+    attn.paged_gqa_decode_q8_0(
+        &stream, q.ptr(), k_cache.ptr(), v_cache.ptr(), KvTables::single(tables.ptr()), seq_len.ptr(),
+        out.ptr(), case.q_heads as i32, case.kv_heads as i32, case.head_dim as i32,
+        1.0 / (case.head_dim as f32).sqrt(), 0.0,
+    )
+    .unwrap();
+    stream.synchronize().unwrap();
+
+    let quantized_v: Vec<Vec<f32>> = plain_v.iter().map(|v| quantize_q8_0(v)).collect();
+    let want = attend(&case, &spread_q, &spread_k, &quantized_v);
+    let rotated = halves(&download(&out, q_len * 2));
+    assert_close("rotated attention", &case, &rotated, &want);
+
+    let exact = attend(&case, &plain_q, &plain_k, &plain_v);
+    let near = distance(&attend(&case, &spread_q, &spread_k, &plain_v), &exact);
+    let far = distance(&attend(&case, &plain_q, &coarse_k, &plain_v), &exact);
+    eprintln!("rotated keys {near:.6} plain keys {far:.6}");
+    assert!(near * 3.0 < far, "rotated {near} is not a third of unrotated {far}");
 }

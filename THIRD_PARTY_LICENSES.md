@@ -7,7 +7,7 @@ TANDEM's own code, documentation and pictures are Copyright (c) 2026 AkCodes23 (
 | `src/tokenizer/spm.rs` | MIT | Follows the SentencePiece merge order of [llama.cpp](https://github.com/ggml-org/llama.cpp), Copyright (c) 2023-2026 The ggml authors. Full text [below](#llamacpp). |
 | Block layouts of the GGUF formats in `src/tensor.rs`, `src/cpu/` and `kernels/` | MIT | Written to match the file format defined by [ggml](https://github.com/ggml-org/ggml), by the same authors. |
 | `src/model/dflash/` and `kernels/dflash.cu` | MIT | Written for TANDEM by following the DFlash2 drafter in llama.cpp, by the same authors. |
-| `src/tokenizer/unicode_letters.rs` | Unicode License v3 | Generated from the Unicode Character Database 16.0. Copyright (c) 1991-2026 Unicode, Inc. Full text [below](#unicode). |
+| `src/tokenizer/unicode_letters.rs`, `src/tokenizer/unicode_nfc.rs` | Unicode License v3 | Generated from the Unicode Character Database 16.0. Copyright (c) 1991-2026 Unicode, Inc. Full text [below](#unicode). |
 | Prompt texts in `src/server/chat/template.rs` and `tests/fixtures/chat_templates.json` | Apache 2.0 | From the chat templates of Qwen2.5-0.5B Instruct and Qwen3-8B, Copyright 2024 Alibaba Cloud, and of MiniCPM5-2B by OpenBMB, so that TANDEM writes chats the way these models expect. Full text [below](#apache-20). |
 | Random numbers in `scripts/hero/hero.html` | Apache 2.0 or MIT | The RXS-M-XS function of [PCG](https://github.com/imneme/pcg-c), Copyright 2014-2019 Melissa O'Neill. |
 | Tone curve in `scripts/hero/hero.html` | CC0 or MIT | The [ACES curve](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/) by Krzysztof Narkowicz. |

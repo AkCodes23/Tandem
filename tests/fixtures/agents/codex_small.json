@@ -1,0 +1,226 @@
+{
+ "model": "qwen3-8b",
+ "stream": true,
+ "input": [
+  {
+   "type": "message",
+   "id": "msg_00000000-0000-0000-0000-000000000005",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "You are a test assistant. This system text is our own."
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_00000000-0000-0000-0000-000000000006",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<note>Context in our own words.</note>"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_00000000-0000-0000-0000-000000000007",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "Fix the bug in calc.py, then say done."
+    }
+   ]
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "name": "exec_command",
+   "description": "A description in our own words.",
+   "strict": false,
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "cmd": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "justification": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "login": {
+      "type": "boolean",
+      "description": "A description in our own words."
+     },
+     "max_output_tokens": {
+      "type": "number",
+      "description": "A description in our own words."
+     },
+     "prefix_rule": {
+      "type": "array",
+      "description": "A description in our own words.",
+      "items": {
+       "type": "string"
+      }
+     },
+     "sandbox_permissions": {
+      "type": "string",
+      "description": "A description in our own words.",
+      "enum": [
+       "use_default",
+       "require_escalated"
+      ]
+     },
+     "shell": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "tty": {
+      "type": "boolean",
+      "description": "A description in our own words."
+     },
+     "workdir": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "yield_time_ms": {
+      "type": "number",
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "cmd"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "type": "function",
+   "name": "write_stdin",
+   "description": "A description in our own words.",
+   "strict": false,
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "chars": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "max_output_tokens": {
+      "type": "number",
+      "description": "A description in our own words."
+     },
+     "session_id": {
+      "type": "number",
+      "description": "A description in our own words."
+     },
+     "yield_time_ms": {
+      "type": "number",
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "session_id"
+    ],
+    "additionalProperties": false
+   }
+  },
+  {
+   "type": "namespace",
+   "name": "message_user",
+   "description": "A description in our own words.",
+   "tools": [
+    {
+     "type": "function",
+     "name": "request_user_input",
+     "description": "A description in our own words.",
+     "strict": false,
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "questions": {
+        "type": "array",
+        "description": "A description in our own words.",
+        "items": {
+         "type": "object",
+         "properties": {
+          "header": {
+           "type": "string",
+           "description": "A description in our own words."
+          },
+          "id": {
+           "type": "string",
+           "description": "A description in our own words."
+          },
+          "options": {
+           "type": "array",
+           "description": "A description in our own words.",
+           "items": {
+            "type": "object",
+            "properties": {
+             "description": {
+              "type": "string",
+              "description": "A description in our own words."
+             },
+             "label": {
+              "type": "string",
+              "description": "A description in our own words."
+             }
+            },
+            "required": [
+             "label",
+             "description"
+            ],
+            "additionalProperties": false
+           }
+          },
+          "question": {
+           "type": "string",
+           "description": "A description in our own words."
+          }
+         },
+         "required": [
+          "id",
+          "header",
+          "question",
+          "options"
+         ],
+         "additionalProperties": false
+        }
+       }
+      },
+      "required": [
+       "questions"
+      ],
+      "additionalProperties": false
+     }
+    }
+   ]
+  }
+ ],
+ "tool_choice": "auto",
+ "parallel_tool_calls": true,
+ "reasoning": {
+  "summary": "auto"
+ },
+ "store": false,
+ "include": [
+  "reasoning.encrypted_content"
+ ],
+ "prompt_cache_key": "00000000-0000-0000-0000-000000000001",
+ "client_metadata": {
+  "x-codex-installation-id": "00000000-0000-0000-0000-000000000002",
+  "root_turn_id": "00000000-0000-0000-0000-000000000003",
+  "session_id": "00000000-0000-0000-0000-000000000001",
+  "originator": "codex_exec",
+  "thread_id": "00000000-0000-0000-0000-000000000001",
+  "x-codex-window-id": "00000000-0000-0000-0000-000000000001:0",
+  "x-codex-turn-metadata": "A long text of our own.",
+  "turn_id": "00000000-0000-0000-0000-000000000003"
+ }
+}

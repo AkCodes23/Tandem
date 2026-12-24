@@ -24,10 +24,10 @@ def architecture(theme, data):
     c.text(20, 37, "You", 14, "soft", 600)
     box(c, 120, 10, 740, 44, "Chat app, agent or script")
     c.arrow([(middle, 54), (middle, 82)])
-    c.text(middle + 12, 73, "OpenAI chat API, tokens stream back", 13, "soft")
+    c.text(middle + 12, 73, "OpenAI and Anthropic APIs, tokens stream back", 13, "soft")
     band(c, 84, 62, "Server", [("Chat format", "templates, thinking"), ("Tools and JSON", "answers that follow a schema"), ("Time limits", "wait, cancel or refuse")])
     c.arrow([(middle, 146), (middle, 172)])
-    band(c, 174, 62, "Scheduler", [("Batches", "up to 32 users"), ("KV cache", "blocks of 16 tokens"), ("Drafting", "copy or drafter"), ("Reading ahead", "while you type")])
+    band(c, 174, 62, "Scheduler", [("Batches", "32 users, fair turns"), ("KV cache", "grows when needed"), ("Drafting", "copy or drafter"), ("Reading ahead", "while you type")])
     c.arrow([(middle, 236), (middle, 262)])
     c.text(20, 291, "Engine", 14, "soft", 600)
     box(c, 120, 264, 740, 44, "One engine thread runs every pass, with tokens of all users in it")
@@ -206,4 +206,60 @@ def shared_blocks(theme, data):
         c.arrow([(x + 34, 68), (x + 34, 104)], "soft", 1.5)
         c.arrow([(x + 106, 182), (x + 106, 146)], "soft", 1.5)
     c.text(120, 240, "Tokens that are already in the cache do not have to be read again.", 13, "soft")
+    return c.svg()
+
+
+def shared_reading(theme, data):
+    before, after = (data["shared_reading"][key] for key in ("before", "after"))
+    c = Canvas(theme, WIDTH, 330, "Four users send the same long prompt at once", "In version 0.1.0 each user's copy was read, one after another. In version 0.2.0 one copy is read, the others wait for its blocks, and all four start writing soon after.")
+    c.legend(20, 28, [("reads the prompt", "cpu", 152), ("waits", "line", 84), ("reads its own question", "disk", 186), ("writes the answer", "gpu", 0)])
+    scale = 336 / (before * 1.25)
+    for x, title, note, last in (
+        (20, "Version 0.1.0", "The same text is read four times.", before),
+        (460, "Version 0.2.0", "It is read once, and everyone uses it.", after),
+    ):
+        c.rect(x, 48, 400, 268, "card", 10)
+        c.text(x + 20, 78, title, 16, "ink", 700)
+        c.text(x + 20, 99, note, 13.5, "soft")
+        left, end = x + 44, x + 380
+        for index, name in enumerate("ABCD"):
+            y = 116 + index * 40
+            c.text(x + 20, y + 20, name, 14.5, "ink", 700)
+            if last == before:
+                begin, ready = left + before * index / 4 * scale, left + before * (index + 1) / 4 * scale
+            else:
+                begin, ready = left + (0 if index == 0 else after * 0.85 * scale), left + after * 0.85 * scale
+            if begin > left:
+                c.rect(left, y + 12, begin - left - 3, 6, "line", 3)
+            if ready > begin:
+                c.rect(begin, y, ready - begin - 2, 30, "cpu", 4)
+            if last != before:
+                c.rect(ready, y, after * 0.15 * scale - 2, 30, "disk", 4)
+                ready = left + after * scale
+            c.rect(ready, y, end - ready, 30, "gpu", 4)
+        mark = left + last * scale
+        c.line(mark, 110, mark, 282, "ink", 1.25)
+        c.text(min(mark, end - 4), 302, f"last answer starts after {last / 1000:.1f} s", 13.5, "ink", 600, "end" if last == before else "middle")
+    return c.svg()
+
+
+def growing_cache(theme, data):
+    c = Canvas(theme, WIDTH, 300, "A KV cache that takes memory only when it needs it", "The addresses of the whole cache are reserved at the start. GPU memory is added behind them in pieces of 2 MiB while chats grow. A short chat therefore leaves about 1.4 GiB of GPU memory to other programs.")
+    c.legend(20, 28, [("weights and working space", "gpu", 208), ("KV cache with memory behind it", "disk", 240), ("addresses only, no memory used", "hair", 0)])
+    left, weights, cache = 196, 470, 190
+    for index, (title, detail, share) in enumerate((
+        ("At the start", "4,096 tokens are ready", 0.163),
+        ("Chats of 15,000 tokens", "pieces of 2 MiB are added", 0.6),
+        ("Cache full", "about 25,000 tokens", 1.0),
+    )):
+        y = 52 + index * 74
+        c.text(20, y + 20, title, 15, "ink", 600)
+        c.text(20, y + 40, detail, 13, "soft")
+        c.rect(left, y, weights, 48, "gpu", 6)
+        c.text(left + weights / 2, y + 30, "Qwen3-8B", 14, "on_fill", 600, "middle")
+        c.rect(left + weights + 4, y, cache, 48, "hair", 6)
+        c.rect(left + weights + 4, y, cache * share, 48, "disk", 6)
+        if index == 0:
+            c.text(left + weights + 4 + cache * (1 + share) / 2, y + 30, "1.4 GiB free", 13.5, "ink", 600, "middle")
+    c.text(20, 284, "Started with a context of 32,768 tokens. The addresses never move, so recorded passes stay valid while the cache grows.", 13.5, "soft")
     return c.svg()

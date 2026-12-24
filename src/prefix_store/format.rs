@@ -3,7 +3,9 @@ use crate::kv_cache::KV_BLOCK_SIZE;
 use crate::prefix_store::checksum::Checksum;
 
 const MAGIC: [u8; 8] = *b"TNDMKV\r\n";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
+#[cfg(test)]
+const VERSION_AT: usize = 8;
 const CONTEXT: &str = "prefix_store::format";
 
 pub const MAX_SEGMENT_BLOCKS: usize = 64;
@@ -284,6 +286,21 @@ mod tests {
             let matching = file_bytes(&endless.key, claimed + 5, 5);
             assert!(Preamble::parse(&bytes, matching).is_err(), "{claimed}");
         }
+    }
+
+    #[test]
+    fn a_prompt_written_before_the_keys_were_rotated_is_refused() {
+        let header = header(28, 5);
+        let right = header.file_bytes();
+        let mut bytes = header.encode().expect("encode");
+        bytes[VERSION_AT..VERSION_AT + 4].copy_from_slice(&3u32.to_le_bytes());
+        let mut unsigned = bytes.clone();
+        unsigned[CHECKSUM_AT..PREAMBLE_BYTES].fill(0);
+        let checksum = Checksum::of(&unsigned);
+        bytes[CHECKSUM_AT..PREAMBLE_BYTES].copy_from_slice(&checksum.to_le_bytes());
+
+        assert!(Preamble::parse(&bytes, right).is_err());
+        assert!(SegmentHeader::decode(&bytes, right).is_err());
     }
 
     #[test]

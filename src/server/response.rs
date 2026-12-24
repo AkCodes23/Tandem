@@ -9,7 +9,7 @@ use crate::json::{JsonValue, json_escape};
 
 use super::chat::{ChatOptions, Delta, OutputParser};
 use super::engine_loop::FINISH_STOP;
-use super::http::{EngineBackend, StreamEvent, SubmissionHandle};
+use super::http::{CompletionRequest, EngineBackend, RejectInfo, StreamEvent, SubmissionHandle};
 
 const FINISH_TOOL_CALLS: &str = "tool_calls";
 const SSE_RECV_POLL_MS: u64 = 50;
@@ -23,37 +23,114 @@ pub struct Reply<'a> {
     pub handle: SubmissionHandle,
     pub backend: Arc<dyn EngineBackend>,
     pub shutdown: Arc<AtomicBool>,
-    pub model: String,
     pub output: Output,
+}
+
+pub trait Format {
+    fn start(&mut self) -> String;
+    fn delta(&mut self, delta: &Delta) -> String;
+    fn alive(&mut self) -> String;
+    fn finish(&mut self, finish_reason: &'static str, prompt_tokens: usize, completion_tokens: usize) -> String;
+    fn body(&self) -> String;
+    fn failed(&mut self, failure: &Failure) -> String;
+    fn stopped(&mut self, _text: &str) {}
+
+    fn refuse(writer: &mut TcpStream, failure: &Failure) -> std::io::Result<()> {
+        failure.write(writer)
+    }
+}
+
+pub fn answer<F: Format>(
+    writer: &mut TcpStream,
+    request: CompletionRequest,
+    output: Output,
+    backend: Arc<dyn EngineBackend>,
+    shutdown: Arc<AtomicBool>,
+    format: impl FnOnce(&SubmissionHandle) -> F,
+) -> std::io::Result<()> {
+    let is_streamed = request.stream;
+    let handle = match backend.submit(request) {
+        Ok(handle) => handle,
+        Err(reject) => return F::refuse(writer, &Failure::from(reject)),
+    };
+    let format = format(&handle);
+    let reply = Reply { writer, handle, backend, shutdown, output };
+    match is_streamed {
+        true => reply.stream(format),
+        false => reply.whole(format),
+    }
+    Ok(())
 }
 
 pub struct Output {
     parser: Option<OutputParser>,
     note: Option<String>,
+    holds_calls: bool,
+    held: Vec<Delta>,
+    stop: Option<String>,
+    dropped: usize,
 }
 
 impl Output {
     pub fn new(options: &ChatOptions) -> Self {
         let names = options.tools.iter().map(|tool| tool.name.clone()).collect();
         let note = (!options.relaxed.is_empty()).then(|| header_text(&options.relaxed.join("; ")));
-        Self { parser: (!options.is_plain()).then(|| OutputParser::new(names)), note }
+        let parser = (!options.is_plain()).then(|| OutputParser::new(names));
+        let holds_calls = !options.stop.is_empty();
+        Self { parser, note, holds_calls, held: Vec::new(), stop: None, dropped: 0 }
+    }
+
+    pub fn parsing(options: &ChatOptions) -> Self {
+        let names = options.tools.iter().map(|tool| tool.name.clone()).collect();
+        Self { parser: Some(OutputParser::new(names)), ..Self::new(options) }
+    }
+
+    pub fn is_parsed(&self) -> bool {
+        self.parser.is_some()
     }
 
     fn push(&mut self, piece: Piece) -> Vec<Delta> {
         let Piece { text, is_marker } = piece;
-        match &mut self.parser {
+        let deltas = match &mut self.parser {
             Some(parser) if is_marker => parser.push_marker(&text),
             Some(parser) => parser.push(&text),
             None => vec![Delta::Content(text)],
+        };
+        self.keep_whole_calls(deltas)
+    }
+
+    fn keep_whole_calls(&mut self, deltas: Vec<Delta>) -> Vec<Delta> {
+        if !self.holds_calls {
+            return deltas;
         }
+        let mut out = Vec::new();
+        for delta in deltas {
+            match delta {
+                Delta::CallStart { .. } | Delta::Arguments { .. } => self.held.push(delta),
+                text => {
+                    out.append(&mut self.held);
+                    out.push(text);
+                }
+            }
+        }
+        if !self.parser.as_ref().is_some_and(OutputParser::is_mid_call) {
+            out.append(&mut self.held);
+        }
+        out
     }
 
     fn finish(&mut self) -> Vec<Delta> {
-        self.parser.as_mut().map_or_else(Vec::new, OutputParser::finish)
+        if self.stop.is_some() && !self.held.is_empty() {
+            self.held.clear();
+            self.dropped = 1;
+        }
+        let mut out = std::mem::take(&mut self.held);
+        out.extend(self.parser.as_mut().map_or_else(Vec::new, OutputParser::finish));
+        out
     }
 
     fn finish_reason(&self, reason: &'static str) -> &'static str {
-        let has_calls = self.parser.as_ref().is_some_and(|parser| parser.calls() > 0);
+        let has_calls = self.parser.as_ref().is_some_and(|parser| parser.calls() > self.dropped);
         if has_calls && reason == FINISH_STOP { FINISH_TOOL_CALLS } else { reason }
     }
 
@@ -77,13 +154,29 @@ enum Ended {
     Gone,
 }
 
-struct Failure {
-    status: u16,
-    phrase: &'static str,
+pub struct Failure {
+    pub status: u16,
+    pub phrase: &'static str,
     kind: &'static str,
-    code: &'static str,
-    message: String,
-    retry_after_ms: Option<u64>,
+    pub code: &'static str,
+    pub message: String,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl From<RejectInfo> for Failure {
+    fn from(reject: RejectInfo) -> Self {
+        match reject {
+            RejectInfo::Overloaded { retry_after_ms, reason } => Self::overloaded(retry_after_ms, reason),
+            RejectInfo::Invalid { reason } => Self::invalid(reason),
+            RejectInfo::TooLong { reason } => Self { code: "context_length_exceeded", ..Self::invalid(reason) },
+            RejectInfo::Unavailable { reason } => Self {
+                status: 503,
+                phrase: "Service Unavailable",
+                code: "engine_unavailable",
+                ..Self::internal(reason)
+            },
+        }
+    }
 }
 
 impl Failure {
@@ -98,7 +191,7 @@ impl Failure {
         }
     }
 
-    fn invalid(message: String) -> Self {
+    pub fn invalid(message: String) -> Self {
         Self {
             status: 400,
             phrase: "Bad Request",
@@ -120,7 +213,7 @@ impl Failure {
         }
     }
 
-    fn write(&self, writer: &mut TcpStream) -> std::io::Result<()> {
+    pub fn write(&self, writer: &mut TcpStream) -> std::io::Result<()> {
         let Some(retry_after_ms) = self.retry_after_ms else {
             return write_error(writer, (self.status, self.phrase), self.kind, self.code, &self.message);
         };
@@ -146,21 +239,14 @@ impl Failure {
     }
 }
 
-pub fn write_overloaded(writer: &mut TcpStream, retry_after_ms: u64, reason: String) -> std::io::Result<()> {
-    Failure::overloaded(retry_after_ms, reason).write(writer)
-}
-
 impl Reply<'_> {
-    pub fn stream(mut self) {
-        let chunks = Chunks::new(&self.handle, &self.model);
+    pub fn stream<F: Format>(mut self, mut format: F) {
         let mut headers_sent = false;
-        let mut send = |writer: &mut TcpStream, output: &Output, body: &str| -> std::io::Result<()> {
+        let mut send = |writer: &mut TcpStream, output: &Output, format: &mut F, body: &str| -> std::io::Result<()> {
             if !headers_sent {
                 write_sse_headers(writer, &output.headers())?;
                 headers_sent = true;
-                if output.parser.is_some() {
-                    writer.write_all(chunks.role().as_bytes())?;
-                }
+                writer.write_all(format.start().as_bytes())?;
             }
             writer.write_all(body.as_bytes())?;
             writer.flush()
@@ -168,53 +254,60 @@ impl Reply<'_> {
         let ended = self.follow(|reply, event| match event {
             Some(piece) => {
                 let deltas = reply.output.push(piece);
-                let body: String = deltas.iter().map(|delta| chunks.delta(delta)).collect();
-                body.is_empty() || send(reply.writer, &reply.output, &body).is_ok()
+                let body: String = deltas.iter().map(|delta| format.delta(delta)).collect();
+                body.is_empty() || send(reply.writer, &reply.output, &mut format, &body).is_ok()
             }
-            None => send(reply.writer, &reply.output, ": keepalive\n\n").is_ok(),
+            None => {
+                let body = format.alive();
+                send(reply.writer, &reply.output, &mut format, &body).is_ok()
+            }
         });
         match ended {
             Ended::Gone => {}
             Ended::Done { finish_reason, prompt_tokens, completion_tokens } => {
-                let mut body: String = self.output.finish().iter().map(|delta| chunks.delta(delta)).collect();
-                body.push_str(&chunks.done(self.output.finish_reason(finish_reason), prompt_tokens, completion_tokens));
-                let _ = send(self.writer, &self.output, &body);
+                let mut body: String = self.output.finish().iter().map(|delta| format.delta(delta)).collect();
+                let finish_reason = self.output.finish_reason(finish_reason);
+                if let Some(text) = &self.output.stop {
+                    format.stopped(text);
+                }
+                body.push_str(&format.finish(finish_reason, prompt_tokens, completion_tokens));
+                let _ = send(self.writer, &self.output, &mut format, &body);
             }
             Ended::Failed(failure) => {
                 let _ = match headers_sent {
-                    true => self.writer.write_all(failure.event().as_bytes()).and_then(|()| self.writer.flush()),
-                    false => failure.write(self.writer),
+                    true => {
+                        let body = format.failed(&failure);
+                        self.writer.write_all(body.as_bytes()).and_then(|()| self.writer.flush())
+                    }
+                    false => F::refuse(self.writer, &failure),
                 };
             }
         }
     }
 
-    pub fn whole(mut self) {
-        let chunks = Chunks::new(&self.handle, &self.model);
-        let mut message = Message::default();
+    pub fn whole<F: Format>(mut self, mut format: F) {
         let ended = self.follow(|reply, event| {
             if let Some(piece) = event {
-                message.extend(reply.output.push(piece));
+                for delta in reply.output.push(piece) {
+                    format.delta(&delta);
+                }
             }
             true
         });
         match ended {
             Ended::Gone => {}
             Ended::Failed(failure) => {
-                let _ = failure.write(self.writer);
+                let _ = F::refuse(self.writer, &failure);
             }
             Ended::Done { finish_reason, prompt_tokens, completion_tokens } => {
-                message.extend(self.output.finish());
-                let body = format!(
-                    r#"{{"id":"{}","object":"chat.completion","created":{},"model":"{}","choices":[{{"index":0,"message":{},"finish_reason":"{}"}}],"usage":{}}}"#,
-                    chunks.id,
-                    chunks.created,
-                    chunks.model,
-                    message.to_json(&chunks),
-                    self.output.finish_reason(finish_reason),
-                    usage(prompt_tokens, completion_tokens)
-                );
-                let _ = write_json_response(self.writer, 200, "OK", &self.output.headers(), &body);
+                for delta in self.output.finish() {
+                    format.delta(&delta);
+                }
+                if let Some(text) = &self.output.stop {
+                    format.stopped(text);
+                }
+                format.finish(self.output.finish_reason(finish_reason), prompt_tokens, completion_tokens);
+                let _ = write_json_response(self.writer, 200, "OK", &self.output.headers(), &format.body());
             }
         }
     }
@@ -237,6 +330,10 @@ impl Reply<'_> {
                     last_text = Instant::now();
                     has_text = true;
                     on_text(self, Some(Piece { text, is_marker }))
+                }
+                Ok(StreamEvent::Stopped { text }) => {
+                    self.output.stop = Some(text);
+                    true
                 }
                 Ok(StreamEvent::Done { finish_reason, prompt_tokens, completion_tokens }) => {
                     return Ended::Done { finish_reason, prompt_tokens, completion_tokens };
@@ -265,6 +362,61 @@ impl Reply<'_> {
     }
 }
 
+pub struct Chat {
+    chunks: Chunks,
+    message: Message,
+    has_role: bool,
+    done: (&'static str, usize, usize),
+}
+
+impl Chat {
+    pub fn new(handle: &SubmissionHandle, model: &str, has_role: bool) -> Self {
+        let chunks = Chunks::new(handle, model);
+        Self { chunks, message: Message::default(), has_role, done: (FINISH_STOP, 0, 0) }
+    }
+}
+
+impl Format for Chat {
+    fn start(&mut self) -> String {
+        if self.has_role { self.chunks.role() } else { String::new() }
+    }
+
+    fn delta(&mut self, delta: &Delta) -> String {
+        self.message.extend(delta);
+        self.chunks.delta(delta)
+    }
+
+    fn alive(&mut self) -> String {
+        ": keepalive\n\n".to_string()
+    }
+
+    fn finish(&mut self, finish_reason: &'static str, prompt_tokens: usize, completion_tokens: usize) -> String {
+        self.done = (finish_reason, prompt_tokens, completion_tokens);
+        self.chunks.done(finish_reason, prompt_tokens, completion_tokens)
+    }
+
+    fn body(&self) -> String {
+        let (finish_reason, prompt_tokens, completion_tokens) = self.done;
+        format!(
+            r#"{{"id":"{}","object":"chat.completion","created":{},"model":"{}","choices":[{{"index":0,"message":{},"finish_reason":"{finish_reason}"}}],"usage":{}}}"#,
+            self.chunks.id,
+            self.chunks.created,
+            self.chunks.model,
+            self.message.to_json(&self.chunks),
+            usage(prompt_tokens, completion_tokens)
+        )
+    }
+
+    fn failed(&mut self, failure: &Failure) -> String {
+        failure.event()
+    }
+}
+
+pub fn request_seed(req_id: u64) -> (u64, u64) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    (now.as_secs(), (now.as_nanos() as u64) ^ req_id.rotate_left(48))
+}
+
 struct Chunks {
     id: String,
     model: String,
@@ -274,13 +426,8 @@ struct Chunks {
 
 impl Chunks {
     fn new(handle: &SubmissionHandle, model: &str) -> Self {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        Self {
-            id: format!("chatcmpl-{}", handle.req_id),
-            model: json_escape(model),
-            created: now.as_secs(),
-            call_seed: (now.as_nanos() as u64) ^ handle.req_id.rotate_left(48),
-        }
+        let (created, call_seed) = request_seed(handle.req_id);
+        Self { id: format!("chatcmpl-{}", handle.req_id), model: json_escape(model), created, call_seed }
     }
 
     fn call_id(&self, index: usize) -> String {
@@ -342,16 +489,14 @@ struct Message {
 }
 
 impl Message {
-    fn extend(&mut self, deltas: Vec<Delta>) {
-        for delta in deltas {
-            match delta {
-                Delta::Content(text) => self.content.push_str(&text),
-                Delta::Reasoning(text) => self.reasoning.push_str(&text),
-                Delta::CallStart { name, .. } => self.calls.push((name, String::new())),
-                Delta::Arguments { text, .. } => {
-                    if let Some((_, arguments)) = self.calls.last_mut() {
-                        arguments.push_str(&text);
-                    }
+    fn extend(&mut self, delta: &Delta) {
+        match delta {
+            Delta::Content(text) => self.content.push_str(text),
+            Delta::Reasoning(text) => self.reasoning.push_str(text),
+            Delta::CallStart { name, .. } => self.calls.push((name.clone(), String::new())),
+            Delta::Arguments { text, .. } => {
+                if let Some((_, arguments)) = self.calls.last_mut() {
+                    arguments.push_str(text);
                 }
             }
         }

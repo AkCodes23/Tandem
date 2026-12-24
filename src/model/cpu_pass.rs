@@ -5,9 +5,9 @@ use std::arch::x86_64::*;
 use std::ops::Range;
 
 use crate::cpu::{
-    CpuThreadPool, MatmulInput, Q8_1_BLOCK_BYTES, QK8_1, SimdLevel, detect_simd_level, f32_to_f16, gemm_cpu, quantize_row_q8_1_cpu,
+    CpuThreadPool, MatmulInput, QuantizedRows, SimdLevel, detect_simd_level, f32_to_f16, gemm_cpu,
 };
-use crate::error::{Result, TandemError};
+use crate::error::Result;
 use crate::kv_cache::{BlockId, KV_BLOCK_SIZE};
 use crate::model::cpu_attention::{GROUP_HEADS, KvHead};
 use crate::model::scratch::MAX_BATCH_ROWS;
@@ -89,7 +89,7 @@ struct CpuScratch {
     proj: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
-    x_q8_1: Vec<u8>,
+    quantized: QuantizedRows,
     /// `(sin, cos)` for each row and rotary frequency. Every layer reuses it.
     rotation: Vec<(f32, f32)>,
 }
@@ -97,7 +97,6 @@ struct CpuScratch {
 impl CpuPass {
     pub fn new(cfg: &ModelConfig) -> Result<Self> {
         let rows = |dim: usize| vec![0.0f32; MAX_BATCH_ROWS * dim];
-        let widest = cfg.hidden_dim.max(cfg.ffn_dim).max(cfg.q_dim());
         let half_dim = cfg.head_dim / 2;
         let inv_head_dim = 1.0 / cfg.head_dim as f32;
         Ok(Self {
@@ -116,7 +115,7 @@ impl CpuPass {
                 proj: rows(cfg.hidden_dim),
                 gate: rows(cfg.ffn_dim),
                 up: rows(cfg.ffn_dim),
-                x_q8_1: vec![0; MAX_BATCH_ROWS * widest.div_ceil(QK8_1) * Q8_1_BLOCK_BYTES],
+                quantized: QuantizedRows::default(),
                 rotation: Vec::with_capacity(MAX_BATCH_ROWS * half_dim),
             },
         })
@@ -166,14 +165,14 @@ impl LayerPass<'_> {
         let (cfg, lw) = (self.cfg, self.weights);
 
         self.rmsnorm(&sc.x, &lw.attn_norm, &mut sc.norm);
-        self.quantize_for(&[&lw.attn_q, &lw.attn_k, &lw.attn_v], &sc.norm, &mut sc.x_q8_1)?;
+        self.quantize_for(&[&lw.attn_q, &lw.attn_k, &lw.attn_v], &sc.norm, &mut sc.quantized)?;
         let projections = [
             (&lw.attn_q, &lw.attn_q_bias, &lw.attn_q_norm, &mut sc.q),
             (&lw.attn_k, &lw.attn_k_bias, &lw.attn_k_norm, &mut sc.k),
             (&lw.attn_v, &lw.attn_v_bias, &None, &mut sc.v),
         ];
         for (weight, bias, head_norm, out) in projections {
-            self.linear(weight, &sc.norm, &sc.x_q8_1, out)?;
+            self.linear(weight, &sc.norm, &sc.quantized, out)?;
             if let Some(bias) = bias {
                 for row in out.chunks_exact_mut(bias.len()).take(self.rows.len()) {
                     add_assign(row, bias);
@@ -191,17 +190,17 @@ impl LayerPass<'_> {
         self.rotate(&mut sc.k, cfg.kv_dim(), &sc.rotation);
         self.store_kv(&sc.k, &sc.v, kv);
         self.attend(&sc.q, kv, &mut sc.attn);
-        self.quantize_for(&[&lw.attn_output], &sc.attn, &mut sc.x_q8_1)?;
-        self.linear(&lw.attn_output, &sc.attn, &sc.x_q8_1, &mut sc.proj)?;
+        self.quantize_for(&[&lw.attn_output], &sc.attn, &mut sc.quantized)?;
+        self.linear(&lw.attn_output, &sc.attn, &sc.quantized, &mut sc.proj)?;
         add_assign(&mut sc.x[..self.rows.len() * cfg.hidden_dim], &sc.proj);
 
         self.rmsnorm(&sc.x, &lw.ffn_norm, &mut sc.norm);
-        self.quantize_for(&[&lw.ffn_gate, &lw.ffn_up], &sc.norm, &mut sc.x_q8_1)?;
-        self.linear(&lw.ffn_gate, &sc.norm, &sc.x_q8_1, &mut sc.gate)?;
-        self.linear(&lw.ffn_up, &sc.norm, &sc.x_q8_1, &mut sc.up)?;
+        self.quantize_for(&[&lw.ffn_gate, &lw.ffn_up], &sc.norm, &mut sc.quantized)?;
+        self.linear(&lw.ffn_gate, &sc.norm, &sc.quantized, &mut sc.gate)?;
+        self.linear(&lw.ffn_up, &sc.norm, &sc.quantized, &mut sc.up)?;
         self.swiglu(&mut sc.gate, &sc.up);
-        self.quantize_for(&[&lw.ffn_down], &sc.gate, &mut sc.x_q8_1)?;
-        self.linear(&lw.ffn_down, &sc.gate, &sc.x_q8_1, &mut sc.proj)?;
+        self.quantize_for(&[&lw.ffn_down], &sc.gate, &mut sc.quantized)?;
+        self.linear(&lw.ffn_down, &sc.gate, &sc.quantized, &mut sc.proj)?;
         add_assign(&mut sc.x[..self.rows.len() * cfg.hidden_dim], &sc.proj);
         Ok(())
     }
@@ -218,28 +217,18 @@ impl LayerPass<'_> {
     }
 
     /// Quantizes the input of `weights` when any of them needs `Q8_1`. They share one input width.
-    fn quantize_for(&self, weights: &[&CpuTensor], x: &[f32], out: &mut [u8]) -> Result<()> {
+    fn quantize_for(&self, weights: &[&CpuTensor], x: &[f32], out: &mut QuantizedRows) -> Result<()> {
         if weights.iter().all(|w| w.dtype == DType::F16) {
             return Ok(());
         }
-        let elements = self.rows.len() * weights[0].cols;
-        let x = &x[..elements];
-        let chunk_bytes = ELEMENTWISE_CHUNK / QK8_1 * Q8_1_BLOCK_BYTES;
-        let out = out.get_mut(..elements / QK8_1 * Q8_1_BLOCK_BYTES).ok_or_else(|| {
-            TandemError::invalid_input("CpuPass::quantize_for", "Q8_1 buffer is too short")
-        })?;
-        self.pool.for_each_chunk(out, chunk_bytes, |chunk, out| {
-            let start = chunk * ELEMENTWISE_CHUNK;
-            let end = (start + ELEMENTWISE_CHUNK).min(elements);
-            quantize_row_q8_1_cpu(&x[start..end], out).expect("chunk sizes match");
-        });
-        Ok(())
+        let n_rows = self.rows.len();
+        out.fill(&x[..n_rows * weights[0].cols], n_rows, self.pool)
     }
 
-    fn linear(&self, w: &CpuTensor, x: &[f32], x_q8_1: &[u8], y: &mut [f32]) -> Result<()> {
+    fn linear(&self, w: &CpuTensor, x: &[f32], quantized: &QuantizedRows, y: &mut [f32]) -> Result<()> {
         let input = match w.dtype {
             DType::F16 => MatmulInput::F32(x),
-            _ => MatmulInput::Q8_1(x_q8_1),
+            _ => MatmulInput::Rows(quantized),
         };
         let pool = Some(self.pool);
         gemm_cpu(w.dtype, &w.data, input, y, w.rows, w.cols, self.rows.len(), pool, self.simd)

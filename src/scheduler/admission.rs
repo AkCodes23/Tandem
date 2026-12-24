@@ -4,6 +4,15 @@ use crate::kv_cache::{KV_BLOCK_SIZE, PagedKvManager};
 pub const DEFAULT_DEADLINE_MS: u64 = 600_000;
 const MIN_RETRY_AFTER_MS: u64 = 100;
 const MAX_RETRY_AFTER_MS: u64 = 60_000;
+const LARGEST_JUMP: f64 = 2.0;
+const LEAST_KNOWN_MS: f64 = 0.01;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueLoad {
+    pub waiting: usize,
+    pub unread_tokens: usize,
+    pub steps_to_start: usize,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdmissionConfig {
@@ -123,8 +132,7 @@ impl AdmissionController {
             return;
         }
         let sample = elapsed_ms / (tokens as f64);
-        let alpha = self.config.ema_alpha;
-        self.ema_prefill_ms_per_tok = alpha * sample + (1.0 - alpha) * self.ema_prefill_ms_per_tok;
+        self.ema_prefill_ms_per_tok = follow(self.ema_prefill_ms_per_tok, sample, self.config.ema_alpha);
     }
 
     /// Updates time-per-output-token (TPOT) EMA with a measured decode iteration.
@@ -132,8 +140,7 @@ impl AdmissionController {
         if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
             return;
         }
-        let alpha = self.config.ema_alpha;
-        self.ema_tpot_ms = alpha * elapsed_ms + (1.0 - alpha) * self.ema_tpot_ms;
+        self.ema_tpot_ms = follow(self.ema_tpot_ms, elapsed_ms, self.config.ema_alpha);
     }
 
     /// Projects request completion time from queued prefill work, request prefill,
@@ -150,11 +157,9 @@ impl AdmissionController {
         queued_prefill_ms + req_prefill_ms + decode_ms
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &self,
-        queue_depth: usize,
-        queued_prefill_tokens: usize,
+        load: QueueLoad,
         prompt_tokens: usize,
         max_tokens: usize,
         prefix_hit_blocks: usize,
@@ -187,32 +192,35 @@ impl AdmissionController {
             };
         }
 
-        if queue_depth >= self.config.max_queue_depth {
-            let queued_wait_ms = (queued_prefill_tokens as f64) * self.ema_prefill_ms_per_tok;
+        if load.waiting >= self.config.max_queue_depth {
+            let queued_wait_ms = (load.unread_tokens as f64) * self.ema_prefill_ms_per_tok;
             return AdmissionDecision::RejectOverloaded {
                 retry_after_ms: clamp_retry_after_ms(queued_wait_ms.max(self.ema_tpot_ms)),
                 reason: format!(
-                    "request queue full ({queue_depth}/{})",
-                    self.config.max_queue_depth
+                    "request queue full ({}/{})",
+                    load.waiting, self.config.max_queue_depth
                 ),
             };
         }
 
         let cached_tokens = prefix_hit_blocks.saturating_mul(KV_BLOCK_SIZE);
         let req_prefill_tokens = prompt_tokens.saturating_sub(cached_tokens).max(1);
-        let estimated_finish_ms =
-            self.estimate_finish_ms(queued_prefill_tokens, req_prefill_tokens, max_tokens);
-        let effective_deadline = deadline_ms.unwrap_or(self.config.default_deadline_ms);
+        let after_steps = |steps: usize| self.estimate_finish_ms(load.unread_tokens, req_prefill_tokens, steps);
+        let estimated_finish_ms = after_steps(max_tokens.saturating_add(load.steps_to_start));
+        let (effective_deadline, projected_ms, goal) = match deadline_ms {
+            Some(deadline) => (deadline, estimated_finish_ms, "finish"),
+            None => (self.config.default_deadline_ms, after_steps(1), "first token"),
+        };
         if effective_deadline == 0 {
             return AdmissionDecision::RejectInvalid {
                 reason: "deadline_ms must be >= 1".to_string(),
             };
         }
-        if estimated_finish_ms > (effective_deadline as f64) {
+        if projected_ms > (effective_deadline as f64) {
             return AdmissionDecision::RejectOverloaded {
-                retry_after_ms: clamp_retry_after_ms(estimated_finish_ms - effective_deadline as f64),
+                retry_after_ms: clamp_retry_after_ms(projected_ms - effective_deadline as f64),
                 reason: format!(
-                    "projected finish {estimated_finish_ms:.2} ms exceeds deadline {effective_deadline} ms"
+                    "projected {goal} {projected_ms:.2} ms exceeds deadline {effective_deadline} ms"
                 ),
             };
         }
@@ -221,6 +229,11 @@ impl AdmissionController {
             estimated_finish_ms,
         }
     }
+}
+
+pub(crate) fn follow(known: f64, sample: f64, share: f64) -> f64 {
+    let most = known.max(LEAST_KNOWN_MS) * LARGEST_JUMP;
+    share * sample.min(most) + (1.0 - share) * known
 }
 
 fn clamp_retry_after_ms(raw_ms: f64) -> u64 {
@@ -311,7 +324,7 @@ mod tests {
     fn a_lone_user_may_ask_for_a_long_answer_at_the_default_settings() {
         let mut ctrl = AdmissionController::new(AdmissionConfig::default()).unwrap();
         (0..100).for_each(|_| ctrl.observe_decode_step(17.0));
-        let decision = ctrl.evaluate(0, 0, 100, 8_000, 0, None, &test_kv_mgr(512));
+        let decision = ctrl.evaluate(QueueLoad::default(), 100, 8_000, 0, None, &test_kv_mgr(512));
         assert!(matches!(decision, AdmissionDecision::Admit { .. }), "{decision:?}");
     }
 
@@ -329,34 +342,34 @@ mod tests {
 
         // Invalid: empty prompt / zero max_tokens / exceeds total pool.
         assert!(matches!(
-            ctrl.evaluate(0, 0, 0, 10, 0, None, &kv),
+            ctrl.evaluate(QueueLoad::default(), 0, 10, 0, None, &kv),
             AdmissionDecision::RejectInvalid { .. }
         ));
         assert!(matches!(
-            ctrl.evaluate(0, 0, 10, 0, 0, None, &kv),
+            ctrl.evaluate(QueueLoad::default(), 10, 0, 0, None, &kv),
             AdmissionDecision::RejectInvalid { .. }
         ));
         assert!(matches!(
-            ctrl.evaluate(0, 0, 128, 1, 0, None, &kv),
+            ctrl.evaluate(QueueLoad::default(), 128, 1, 0, None, &kv),
             AdmissionDecision::RejectInvalid { .. }
         ));
 
         // Queue full -> RejectOverloaded.
-        let q_rej = ctrl.evaluate(2, 128, 16, 4, 0, None, &kv);
+        let q_rej = ctrl.evaluate(QueueLoad { waiting: 2, unread_tokens: 128, steps_to_start: 0 }, 16, 4, 0, None, &kv);
         assert!(matches!(
             q_rej,
             AdmissionDecision::RejectOverloaded { retry_after_ms, .. } if retry_after_ms >= 100
         ));
 
         // Tight deadline -> RejectOverloaded.
-        let d_rej = ctrl.evaluate(0, 0, 32, 16, 0, Some(5), &kv);
+        let d_rej = ctrl.evaluate(QueueLoad::default(), 32, 16, 0, Some(5), &kv);
         assert!(matches!(
             d_rej,
             AdmissionDecision::RejectOverloaded { retry_after_ms, .. } if retry_after_ms >= 100
         ));
 
         // Valid request with generous deadline -> Admit.
-        let ok = ctrl.evaluate(0, 0, 32, 16, 0, Some(500), &kv);
+        let ok = ctrl.evaluate(QueueLoad::default(), 32, 16, 0, Some(500), &kv);
         match ok {
             AdmissionDecision::Admit {
                 estimated_finish_ms,
@@ -368,7 +381,7 @@ mod tests {
         }
 
         // Prefix hits shrink estimated prefill cost and satisfy a tighter deadline.
-        let hit_ok = ctrl.evaluate(0, 0, 32, 16, 2, Some(165), &kv);
+        let hit_ok = ctrl.evaluate(QueueLoad::default(), 32, 16, 2, Some(165), &kv);
         match hit_ok {
             AdmissionDecision::Admit {
                 estimated_finish_ms,
@@ -386,8 +399,8 @@ mod tests {
         kv.allocate_sequence(99, 48).unwrap();
         let ctrl = AdmissionController::new(AdmissionConfig::default()).unwrap();
 
-        assert!(ctrl.evaluate(0, 0, 16, 48, 0, Some(5_000), &kv).is_admitted());
-        let too_large = ctrl.evaluate(0, 0, 16, 49, 0, Some(5_000), &kv);
+        assert!(ctrl.evaluate(QueueLoad::default(), 16, 48, 0, Some(5_000), &kv).is_admitted());
+        let too_large = ctrl.evaluate(QueueLoad::default(), 16, 49, 0, Some(5_000), &kv);
         assert!(matches!(too_large, AdmissionDecision::RejectInvalid { .. }));
     }
 }

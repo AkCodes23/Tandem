@@ -1,8 +1,8 @@
 use tandem::cpu::simd_avx512 as k;
 use tandem::cpu::{
     CpuThreadPool, MatmulInput, Q4_K_BLOCK_BYTES, Q5_0_BLOCK_BYTES, Q6_K_BLOCK_BYTES,
-    Q8_0_BLOCK_BYTES, Q8_1_BLOCK_BYTES, SimdLevel, detect_simd_level, f32_to_f16, gemm_cpu,
-    quantize_row_q8_1_cpu,
+    Q8_0_BLOCK_BYTES, Q8_1_BLOCK_BYTES, QuantizedRows, SimdLevel, detect_simd_level, f32_to_f16,
+    gemm_cpu, quantize_row_q8_1_cpu,
 };
 use tandem::tensor::DType;
 
@@ -245,4 +245,43 @@ fn a_rows_result_does_not_depend_on_how_many_rows_share_the_batch() {
             }
         }
     }
+}
+
+#[test]
+fn rows_prepared_on_all_threads_give_the_bits_of_the_per_row_dot() {
+    let pool = CpuThreadPool::new_default().unwrap();
+    let level = detect_simd_level();
+    let mut rows = QuantizedRows::default();
+    let mut rng = Rng(0xabcd_0002);
+    for dtype in [DType::Q5_0, DType::Q8_0, DType::Q4K, DType::Q6K] {
+        for (n_rows, in_dim) in [(33usize, 1280usize), (8, 256), (32, 1024), (1, 1280), (2, 1024), (3, 256)] {
+            let out_dim = 37usize;
+            let w = make_weights(dtype, out_dim, in_dim, &mut rng);
+            let x: Vec<f32> = (0..n_rows * in_dim).map(|_| rng.unit()).collect();
+            let xq = quantize_rows(&x, in_dim, n_rows);
+            rows.fill(&x, n_rows, &pool).unwrap();
+
+            let guard = f32::from_bits(0x7fc0_1234);
+            let mut y = vec![guard; (n_rows + 2) * out_dim];
+            gemm_cpu(dtype, &w, MatmulInput::Rows(&rows), &mut y, out_dim, in_dim, n_rows, Some(&pool), level)
+                .unwrap();
+
+            let want = reference(dtype, level, &w, &xq, out_dim, in_dim, n_rows);
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&y[..want.len()]), bits(&want), "{dtype} rows={n_rows} in={in_dim}");
+            assert!(y[want.len()..].iter().all(|v| v.to_bits() == guard.to_bits()), "wrote past row {n_rows}");
+        }
+    }
+}
+
+#[test]
+fn prepared_rows_of_another_shape_are_refused() {
+    let pool = CpuThreadPool::new_default().unwrap();
+    let mut rows = QuantizedRows::default();
+    assert!(rows.fill(&vec![0.5; 100], 3, &pool).is_err());
+    rows.fill(&vec![0.5; 4 * 256], 4, &pool).unwrap();
+    let w = make_weights(DType::Q4K, 16, 256, &mut Rng(1));
+    let mut y = vec![0.0f32; 8 * 16];
+    let input = MatmulInput::Rows(&rows);
+    assert!(gemm_cpu(DType::Q4K, &w, input, &mut y, 16, 256, 8, Some(&pool), detect_simd_level()).is_err());
 }

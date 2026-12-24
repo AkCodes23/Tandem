@@ -4,10 +4,12 @@ use crate::error::{Result, TandemError};
 use crate::gguf::{GgufFile, GgufValue};
 
 mod bpe;
+mod nfc;
 mod pretokenize;
 mod spm;
 mod text_stream;
 mod unicode_letters;
+mod unicode_nfc;
 
 use bpe::BpeMerges;
 pub use pretokenize::PreTokenizerStyle;
@@ -507,7 +509,11 @@ impl Tokenizer {
                 out.extend(self.token_id(ch.encode_utf8(&mut [0; 4])).or(self.unk_token_id));
             }
         };
-        self.merges.encode(pretokenize(text, self.pre_style), emit_characters, out);
+        let text = match self.pre_style {
+            PreTokenizerStyle::Qwen2 => nfc::joined(text),
+            _ => text.into(),
+        };
+        self.merges.encode(pretokenize(&text, self.pre_style), emit_characters, out);
     }
 
     fn encode_spm_segment(&self, text: &str, prepend_space: bool, out: &mut Vec<u32>) {

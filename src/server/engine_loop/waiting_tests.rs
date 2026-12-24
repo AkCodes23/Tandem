@@ -54,7 +54,7 @@ fn a_request_that_can_never_fit_and_one_beyond_the_queue_are_refused_at_once() {
     let mut beyond = host.submit(request(&prompt(5, 1), 1));
     host.turn();
 
-    assert!(matches!(never.poll().replied, Some(Err(RejectInfo::Invalid { .. }))));
+    assert!(matches!(never.poll().replied, Some(Err(RejectInfo::TooLong { .. }))));
     assert!(waiting.iter_mut().all(|client| matches!(client.poll().replied, Some(Ok(_)))));
     assert!(matches!(beyond.poll().replied, Some(Err(RejectInfo::Overloaded { .. }))));
     host.finish(&mut running);

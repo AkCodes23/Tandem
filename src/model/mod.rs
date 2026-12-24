@@ -10,6 +10,7 @@ mod kv_transfer;
 mod layout;
 pub mod scratch;
 mod shapes;
+mod short_context;
 mod stream;
 mod token_table;
 mod upload;
@@ -22,11 +23,11 @@ use crate::cpu::can_dequantize;
 use crate::cuda::{CudaContext, DevicePtr};
 use crate::error::{Result, TandemError};
 use crate::gguf::{ChunkedWeightReader, GgufFile};
-use crate::kv_cache::PagedKvManager;
+use crate::kv_cache::{KV_BLOCK_SIZE, PagedKvManager};
 use crate::memory::vram_arena::align_up;
 use crate::memory::{
     DEFAULT_PINNED_POOL_BYTES, DEFAULT_STAGING_CHUNK_BYTES,
-    DenseSplitPlan, GPU_ALIGNMENT_BYTES, HostRamBudget,
+    DenseSplitPlan, GPU_ALIGNMENT_BYTES, GrowingKv, HostRamBudget,
     HostRamSnapshot, MIN_FREE_HOST_RAM_FLOOR_BYTES, VramArena, VramBudget, VramRequest,
     plan_staging_ring_bytes,
 };
@@ -40,8 +41,9 @@ use dflash::DraftFile;
 pub use stream::StreamSlots;
 pub(crate) use generate::verify_round;
 pub use generate::{DraftStats, GenerateOptions, GenerateResult, StopReason};
-use layout::{Layout, LayoutRequest, MovableTable, TablePlace};
+use layout::{BlockCosts, Layout, LayoutRequest, MovableTable, TablePlace};
 use scratch::ScratchLayout;
+pub use short_context::ShortContext;
 pub use token_table::TokenTable;
 pub use upload::{MatrixWeight, StackedPart, StackedWeight};
 use upload::{WeightUploader, gpu_tensor_bytes, open_model};
@@ -51,6 +53,7 @@ const TOKEN_TABLE: &str = "token_embd.weight";
 
 /// Host RAM held back for the runtime, the tokenizer and I/O staging on top of the free floor.
 const HOST_RUNTIME_RESERVE_BYTES: usize = 256 * 1024 * 1024;
+const TOKENS_READY_AT_LOAD: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KvDType {
@@ -157,6 +160,7 @@ pub struct CpuLayerWeights {
 
 pub struct LoadedModel {
     pub config: ModelConfig,
+    pub short_context: Option<ShortContext>,
     pub tokenizer: Tokenizer,
     pub budget: VramBudget,
     pub host_budget: HostRamBudget,
@@ -170,6 +174,7 @@ pub struct LoadedModel {
     pub kv_dtype: KvDType,
     pub narrowed_by_drafter: bool,
     pub kv_layer_plane_bytes: usize,
+    pub kv_planned_bytes: usize,
     pub k_pools: Vec<DevicePtr>,
     pub v_pools: Vec<DevicePtr>,
     pub scratch: ScratchLayout,
@@ -233,23 +238,23 @@ impl LoadedModel {
         let path_ref = model_path.as_ref();
         let (gguf, packer) = open_model(ctx, path_ref)?;
         gguf.validate_supported_tensors()?;
-        let config = ModelConfig::from_gguf(&gguf, ctx_override)?;
+        let mut config = ModelConfig::from_gguf(&gguf, ctx_override)?;
         shapes::validate_tensor_shapes(&gguf, &config)?;
 
         let shared_weights_bytes = compute_shared_weights_bytes(&gguf, &config)?;
         let layer_byte_sizes = compute_per_layer_weights_bytes(&gguf, &config)?;
-        let max_blocks = PagedKvManager::blocks_for_tokens(config.max_context_length).max(1);
-        let scratch_bytes = ScratchLayout::required_bytes(&config, max_blocks)?;
-        let shared_gpu_bytes = shared_weights_bytes
-            .checked_add(scratch_bytes)
-            .and_then(|bytes| bytes.checked_add(AttentionOps::DEVICE_BYTES))
-            .ok_or_else(|| {
-                TandemError::invalid_input("LoadedModel::load_with_options", "shared GPU bytes overflow")
-            })?;
+        let shared_gpu_bytes = shared_weights_bytes.checked_add(AttentionOps::DEVICE_BYTES).ok_or_else(|| {
+            TandemError::invalid_input("LoadedModel::load_with_options", "shared GPU bytes overflow")
+        })?;
 
         let movable_table = movable_table(&gguf, &config)?;
-        let drafter_bytes = drafter.map_or(Ok(0), |file| file.vram_bytes(&config, max_blocks))?;
-        let VramRequest { limit_bytes, reserve_bytes } = vram.into();
+        let costs_of = |blocks| {
+            Ok(BlockCosts {
+                scratch_bytes: ScratchLayout::required_bytes(&config, blocks)?,
+                drafter_bytes: drafter.map_or(Ok(0), |file| file.vram_bytes(&config, blocks))?,
+            })
+        };
+        let VramRequest { limit_bytes, reserve_bytes, full_context } = vram.into();
         let budget = VramBudget::query(ctx, limit_bytes.unwrap_or(usize::MAX), reserve_bytes)?;
 
         let host_snapshot = HostRamSnapshot::query()?;
@@ -270,18 +275,22 @@ impl LoadedModel {
             layer_byte_sizes: &layer_byte_sizes,
             shared_gpu_bytes,
             movable_table,
-            drafter_bytes,
-            max_blocks,
+            costs_of: &costs_of,
+            context_blocks: PagedKvManager::blocks_for_tokens(config.max_context_length).max(1),
             budget: &budget,
             host_budget: &host_budget,
             gpu_layers: requested_gpu_layers,
+            full_context,
         };
         let layout = match drafter {
             Some(_) => request.choose_beside_drafter(kv_dtype.into())?,
             None => request.choose(kv_dtype.into())?,
         };
-        let Layout { kv_dtype, kv_layer_plane_bytes, slot_weight_bytes, slot_plane_bytes, stream_bytes, .. } = layout;
-        let Layout { split_plan, narrowed_by_drafter, table_place, .. } = layout;
+        let Layout { kv_dtype, kv_planes, slot_weight_bytes, slot_plane_bytes, stream_bytes, .. } = layout;
+        let Layout { split_plan, narrowed_by_drafter, table_place, kv_blocks, scratch_bytes, .. } = layout;
+        let requested_context = config.max_context_length;
+        config.max_context_length = requested_context.min(kv_blocks * KV_BLOCK_SIZE);
+        let short_context = ShortContext::of(config.max_context_length, requested_context, drafter.is_some());
         let moved_table = movable_table.filter(|_| table_place == TablePlace::MainMemory);
         let shared_weights_bytes = shared_weights_bytes - moved_table.map_or(0, |table| table.gpu_bytes);
 
@@ -294,13 +303,8 @@ impl LoadedModel {
                 })?,
             GPU_ALIGNMENT_BYTES,
         )?;
-        let mut arena = VramArena::new(
-            ctx,
-            &budget,
-            gpu_weights_bytes,
-            split_plan.gpu_kv_bytes,
-            scratch_bytes,
-        )?;
+        budget.admit(gpu_weights_bytes + scratch_bytes + kv_planes.mapped_bytes(kv_blocks))?;
+        let mut arena = VramArena::new(ctx, &budget, gpu_weights_bytes, 0, scratch_bytes)?;
 
         let mut uploader = WeightUploader::new(ctx, packer, &gguf, &mut arena, path_ref, staging_ring_bytes);
 
@@ -385,24 +389,26 @@ impl LoadedModel {
         }
 
         let cpu_kv_cache = (split_plan.cpu_layers > 0)
-            .then(|| CpuKvCache::new(&config, split_plan.cpu_layers, max_blocks));
+            .then(|| CpuKvCache::new(&config, split_plan.cpu_layers, kv_blocks));
 
-        // Partition Region B into contiguous K/V pools per GPU layer (all 256-byte aligned).
-        let kv_base = arena.kv_region().ptr.as_raw();
-        let mut k_pools = Vec::with_capacity(split_plan.gpu_layers);
-        let mut v_pools = Vec::with_capacity(split_plan.gpu_layers);
-        for l in 0..split_plan.gpu_layers {
-            let k_off = (2 * l) * kv_layer_plane_bytes;
-            let v_off = (2 * l + 1) * kv_layer_plane_bytes;
-            k_pools.push(DevicePtr(kv_base + k_off as u64));
-            v_pools.push(DevicePtr(kv_base + v_off as u64));
-        }
+        let first_blocks = PagedKvManager::blocks_for_tokens(TOKENS_READY_AT_LOAD);
+        let kv_memory = (kv_planes.count > 0)
+            .then(|| GrowingKv::reserve(ctx, kv_planes, first_blocks, kv_blocks))
+            .transpose()?;
+        let planes: Vec<DevicePtr> =
+            kv_memory.iter().flat_map(|kv| (0..kv_planes.count).map(|index| kv.plane(index))).collect();
+        let (k_pools, v_pools) = planes.chunks_exact(2).map(|pair| (pair[0], pair[1])).unzip();
 
-        let kv_manager = PagedKvManager::new(config.kv_config_for(kv_dtype), max_blocks)?;
-        let scratch = ScratchLayout::allocate(&mut arena, &config, max_blocks)?;
+        let kv_manager = PagedKvManager::new(config.kv_config_for(kv_dtype), kv_blocks)?;
+        let kv_manager = match kv_memory {
+            Some(memory) => kv_manager.backed_by(Box::new(memory)),
+            None => kv_manager,
+        };
+        let scratch = ScratchLayout::allocate(&mut arena, &config, kv_blocks)?;
 
         Ok(Self {
             config,
+            short_context,
             tokenizer,
             budget,
             host_budget,
@@ -420,7 +426,8 @@ impl LoadedModel {
             kv_manager,
             kv_dtype,
             narrowed_by_drafter,
-            kv_layer_plane_bytes,
+            kv_layer_plane_bytes: kv_planes.stride_bytes,
+            kv_planned_bytes: kv_planes.mapped_bytes(kv_blocks),
             k_pools,
             v_pools,
             scratch,
@@ -430,6 +437,14 @@ impl LoadedModel {
 
     pub fn is_hybrid(&self) -> bool {
         self.split_plan.is_hybrid()
+    }
+
+    pub fn planned_vram_bytes(&self) -> usize {
+        self.arena.total_bytes() + self.kv_planned_bytes
+    }
+
+    pub fn mapped_vram_bytes(&self) -> usize {
+        self.arena.total_bytes() + self.kv_manager.mapped_bytes()
     }
 
     pub fn kv_layer_bytes(&self) -> usize {

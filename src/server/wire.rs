@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Shutdown, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 use super::http::ServerConfig;
@@ -9,6 +9,7 @@ const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const DRAIN_BUDGET_MS: u64 = 1000;
 const MAX_DRAIN_BYTES: usize = MAX_BODY_BYTES + 64 * 1024;
 const OPEN_PATH: &str = "/health";
+const CONTINUE_REPLY: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 #[derive(Debug)]
 pub struct Refusal {
@@ -60,7 +61,10 @@ struct Head {
     host: Option<String>,
     origin: Option<String>,
     authorization: Option<String>,
-    content_length: usize,
+    api_key: Option<String>,
+    content_length: Option<usize>,
+    is_http_1_0: bool,
+    expects_continue: bool,
 }
 
 #[derive(Debug)]
@@ -74,6 +78,7 @@ pub struct HttpRequest {
 struct DeadlineReader<'a> {
     stream: &'a TcpStream,
     deadline: Instant,
+    idle: Duration,
 }
 
 impl Read for DeadlineReader<'_> {
@@ -82,7 +87,7 @@ impl Read for DeadlineReader<'_> {
         if remaining.is_zero() {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request read deadline exceeded"));
         }
-        self.stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        self.stream.set_read_timeout(Some(remaining.min(self.idle).max(Duration::from_millis(1))))?;
         self.stream.read(buf)
     }
 }
@@ -91,22 +96,32 @@ pub fn read_http_request(stream: &TcpStream, config: &ServerConfig) -> WireResul
     let on_loopback = stream.local_addr().is_ok_and(|addr| addr.ip().is_loopback());
     let started = Instant::now();
     let deadline = started + config.header_timeout.min(config.read_timeout);
-    let mut reader = BufReader::new(DeadlineReader { stream, deadline });
+    let mut reader = BufReader::new(DeadlineReader { stream, deadline, idle: config.idle_timeout });
     let head = read_head(&mut reader)?;
     check_source(&head, on_loopback)?;
     let is_authorized = has_key(&head, config.api_key.as_ref());
-    let is_open = head.path == OPEN_PATH && head.content_length == 0;
+    let body_bytes = head.content_length.unwrap_or(0);
+    let is_open = head.path == OPEN_PATH && body_bytes == 0;
     if !is_authorized && !is_open {
-        let message = "a valid 'Authorization: Bearer' key is required";
+        let message = "a valid 'Authorization: Bearer' or 'x-api-key' key is required";
         return Err(Refusal::new(401, "Unauthorized", "invalid_api_key", message));
     }
-    if head.content_length > MAX_BODY_BYTES {
+    if body_bytes > MAX_BODY_BYTES {
         return Err(Refusal::new(413, "Payload Too Large", "bad_request", "request body exceeds limit"));
     }
+    invite_body(stream, &head)?;
     reader.get_mut().deadline = started + config.read_timeout;
-    let mut body = vec![0u8; head.content_length];
+    let mut body = vec![0u8; body_bytes];
     reader.read_exact(&mut body).map_err(|err| read_error(&err, "body"))?;
     Ok(HttpRequest { method: head.method, path: head.path, is_authorized, body })
+}
+
+fn invite_body(mut stream: &TcpStream, head: &Head) -> WireResult<()> {
+    if !head.expects_continue || head.is_http_1_0 || head.content_length.unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let sent = stream.write_all(CONTINUE_REPLY);
+    sent.map_err(|err| Refusal::bad_request(format!("failed to answer Expect: {err}")))
 }
 
 fn read_head(reader: &mut BufReader<DeadlineReader<'_>>) -> WireResult<Head> {
@@ -120,6 +135,7 @@ fn read_head(reader: &mut BufReader<DeadlineReader<'_>>) -> WireResult<Head> {
     let mut head = Head {
         method: method.to_string(),
         path: path.split('?').next().unwrap_or(path).to_string(),
+        is_http_1_0: parts.next() == Some("HTTP/1.0"),
         ..Head::default()
     };
     let mut used = request_line.len();
@@ -139,15 +155,24 @@ fn read_head(reader: &mut BufReader<DeadlineReader<'_>>) -> WireResult<Head> {
     }
 }
 
+fn set_once<T>(field: &mut Option<T>, name: &str, value: T) -> WireResult<()> {
+    match field.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(Refusal::bad_request(format!("the {name} header came twice"))),
+    }
+}
+
 fn read_header(head: &mut Head, name: &str, value: &str) -> WireResult<()> {
     match name.to_ascii_lowercase().as_str() {
         "content-length" => {
-            head.content_length =
-                value.parse().map_err(|_| Refusal::bad_request("invalid Content-Length header"))?;
+            let bytes = value.parse().map_err(|_| Refusal::bad_request("invalid Content-Length header"))?;
+            set_once(&mut head.content_length, "Content-Length", bytes)?;
         }
-        "host" => head.host = Some(value.to_string()),
-        "origin" => head.origin = Some(value.to_string()),
-        "authorization" => head.authorization = Some(value.to_string()),
+        "expect" => head.expects_continue = value.eq_ignore_ascii_case("100-continue"),
+        "host" => set_once(&mut head.host, "Host", value.to_string())?,
+        "origin" => set_once(&mut head.origin, "Origin", value.to_string())?,
+        "authorization" => set_once(&mut head.authorization, "Authorization", value.to_string())?,
+        "x-api-key" => set_once(&mut head.api_key, "x-api-key", value.to_string())?,
         "transfer-encoding" if !value.eq_ignore_ascii_case("identity") => {
             return Err(Refusal::bad_request("chunked transfer-encoding is not supported"));
         }
@@ -190,15 +215,28 @@ fn check_source(head: &Head, on_loopback: bool) -> WireResult<()> {
 fn has_key(head: &Head, key: Option<&ApiKey>) -> bool {
     let given = head.authorization.as_deref().and_then(|value| value.split_once(' '));
     key.is_none_or(|key| {
-        given.is_some_and(|(scheme, given)| scheme.eq_ignore_ascii_case("bearer") && key.matches(given.trim()))
+        let is_bearer =
+            given.is_some_and(|(scheme, given)| scheme.eq_ignore_ascii_case("bearer") && key.matches(given.trim()));
+        is_bearer || head.api_key.as_deref().is_some_and(|given| key.matches(given))
     })
 }
 
-fn host_name(authority: &str) -> &str {
-    match authority.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or(rest),
-        None => authority.split(':').next().unwrap_or(authority),
-    }
+fn host_name(authority: &str) -> Option<&str> {
+    let (name, port) = match authority.strip_prefix('[') {
+        Some(rest) => rest.split_once(']')?,
+        None => authority.split_at(authority.find(':').unwrap_or(authority.len())),
+    };
+    let is_name = if authority.starts_with('[') { is_ipv6(name) } else { !name.is_empty() };
+    let is_port = port.is_empty() || is_port_number(port.strip_prefix(':')?);
+    (is_port && is_name).then_some(name)
+}
+
+fn is_ipv6(name: &str) -> bool {
+    name.split('%').next().is_some_and(|address| address.parse::<Ipv6Addr>().is_ok())
+}
+
+fn is_port_number(port: &str) -> bool {
+    port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 fn is_loopback_name(name: &str) -> bool {
@@ -206,27 +244,27 @@ fn is_loopback_name(name: &str) -> bool {
 }
 
 fn is_trusted_source(host: Option<&str>, origin: Option<&str>, on_loopback: bool) -> bool {
-    let host = host.map(host_name);
-    if on_loopback && host.is_some_and(|name| !is_loopback_name(name)) {
+    let name = host.and_then(host_name);
+    if on_loopback && host.is_some() && !name.is_some_and(is_loopback_name) {
         return false;
     }
     let Some(origin) = origin else {
         return true;
     };
-    let Some((_, authority)) = origin.split_once("://") else {
+    let Some(origin_name) = origin.split_once("://").and_then(|(_, authority)| host_name(authority)) else {
         return false;
     };
-    let origin_name = host_name(authority);
     match on_loopback {
         true => is_loopback_name(origin_name),
-        false => host.is_some_and(|name| name.eq_ignore_ascii_case(origin_name)),
+        false => name.is_some_and(|name| name.eq_ignore_ascii_case(origin_name)),
     }
 }
 
 pub fn drain_and_close(sock: &mut TcpStream) {
     let _ = sock.flush();
     let _ = sock.shutdown(Shutdown::Write);
-    let mut reader = DeadlineReader { stream: sock, deadline: Instant::now() + Duration::from_millis(DRAIN_BUDGET_MS) };
+    let budget = Duration::from_millis(DRAIN_BUDGET_MS);
+    let mut reader = DeadlineReader { stream: sock, deadline: Instant::now() + budget, idle: budget };
     let mut buf = [0u8; 8192];
     let mut drained = 0;
     while drained < MAX_DRAIN_BYTES {
@@ -264,6 +302,8 @@ mod tests {
         assert!(is_trusted_source(host, None, false));
         assert!(is_trusted_source(host, Some("http://192.168.1.5:8080"), false));
         assert!(!is_trusted_source(host, Some("https://evil.example"), false));
+        assert!(!is_trusted_source(host, Some("http://192.168.1.5:8080@evil.example"), false));
+        assert!(!is_trusted_source(Some("[fe80::1]"), Some("http://[fe80::1].evil.example"), false));
     }
 
     #[test]

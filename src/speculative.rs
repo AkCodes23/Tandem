@@ -18,8 +18,8 @@ const DRAFT_SIZES: [usize; 4] = [1, 3, 7, 15];
 const ALONE_COST: StepCost = StepCost { several_rows: 0.0, row: 0.007, row_per_context_token: 0.0018 / 1000.0 };
 const GPU_COST: StepCost = StepCost { several_rows: 0.0, row: 0.02, row_per_context_token: 0.05 / 1000.0 };
 const SPLIT_COST: StepCost = StepCost { several_rows: 0.13, row: 0.035, row_per_context_token: 0.025 / 1000.0 };
-const MATCH_CLASSES: usize = 4;
-const FIRST_ODDS: [f32; MATCH_CLASSES] = [0.2, 0.4, 0.6, 0.8];
+const MATCH_CLASSES: usize = 5;
+const FIRST_ODDS: [f32; MATCH_CLASSES] = [0.2, 0.3, 0.4, 0.6, 0.8];
 const ODDS_WEIGHT: f32 = 3.0;
 const MEMORY: f32 = 0.9;
 const RECOVERY: f32 = 0.02;
@@ -105,6 +105,7 @@ pub struct NgramSpeculator {
     indexed: usize,
     last_end: HashMap<[u32; KEY_TOKENS], usize>,
     previous_end: Vec<Option<usize>>,
+    last_token_end: HashMap<u32, usize>,
     odds: [Odds; MATCH_CLASSES],
     drafted_class: usize,
     rounds: u64,
@@ -126,6 +127,7 @@ impl NgramSpeculator {
             indexed: 0,
             last_end: HashMap::new(),
             previous_end: Vec::new(),
+            last_token_end: HashMap::new(),
             odds: std::array::from_fn(Odds::first),
             drafted_class: 0,
             rounds: 0,
@@ -151,6 +153,7 @@ impl NgramSpeculator {
             let key = end.checked_sub(KEY_TOKENS - 1).map(|start| [history[start], history[end]]);
             let earlier = key.and_then(|key| self.last_end.insert(key, end));
             self.previous_end.push(earlier);
+            self.last_token_end.insert(history[end], end);
             self.indexed = end + 1;
         }
     }
@@ -201,6 +204,13 @@ impl NgramSpeculator {
     }
 
     fn longest_match(&self, history: &[u32]) -> Option<Match> {
+        self.keyed_match(history).or_else(|| {
+            let end = *self.last_token_end.get(history.last()?)?;
+            Some(Match { end, len: 1 })
+        })
+    }
+
+    fn keyed_match(&self, history: &[u32]) -> Option<Match> {
         let key = history.last_chunk::<KEY_TOKENS>()?;
         let ends = std::iter::successors(self.last_end.get(key).copied(), |end| self.previous_end[*end]);
         let mut best: Option<Match> = None;
@@ -225,10 +235,11 @@ fn continuation(history: &[u32], match_end: usize, tokens: usize) -> Vec<u32> {
 
 fn match_class(len: usize) -> usize {
     match len {
-        0..=2 => 0,
-        3..=4 => 1,
-        5..=8 => 2,
-        _ => 3,
+        0..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
     }
 }
 
@@ -260,6 +271,18 @@ mod tests {
         let text: Vec<u32> = (0..6000).chain(100..112).collect();
         assert_eq!(speculator().propose(&text, 15, 0).len(), 15);
         assert!(speculator().propose(&text, 15, 3).len() < 15);
+    }
+
+    #[test]
+    fn one_matching_token_is_enough_to_draft() {
+        let history = [1u32, 2, 3, 4, 5, 60, 2];
+        assert_eq!(speculator().propose(&history, 1, 0), vec![3]);
+    }
+
+    #[test]
+    fn a_longer_match_wins_over_a_newer_single_token() {
+        let history = [1u32, 2, 30, 9, 2, 40, 1, 2];
+        assert_eq!(speculator().propose(&history, 1, 0), vec![30]);
     }
 
     #[test]

@@ -36,6 +36,9 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
             EngineCommand::Health { reply_tx } => {
                 let _ = reply_tx.send(HealthSnapshot { status: "failed".to_string(), ..self.health() });
             }
+            EngineCommand::CountTokens { reply_tx, .. } => {
+                let _ = reply_tx.send(Err(RejectInfo::Unavailable { reason: reason.to_string() }));
+            }
             EngineCommand::ListModels { .. } | EngineCommand::Cancel { .. } | EngineCommand::Shutdown => {}
         }
     }

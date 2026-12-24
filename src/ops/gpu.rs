@@ -903,12 +903,14 @@ impl FusedOps {
                 format!("eps must be finite and positive, got {}", heads.eps),
             ));
         }
-        let (function, k_out, v_out) = match heads.kv_out {
+        let (function, k_out, v_out, spread_bytes) = match heads.kv_out {
             HeadKvOut::CacheF16 { k_cache, v_cache } => {
                 tables.validate(CONTEXT)?;
-                (&self.fn_fused_heads_to_f16_cache, k_cache, v_cache)
+                (&self.fn_fused_heads_to_f16_cache, k_cache, v_cache, 0)
             }
-            HeadKvOut::RowsF32 { k, v } => (&self.fn_fused_heads_to_f32, k, v),
+            HeadKvOut::RowsF32 { k, v } => {
+                (&self.fn_fused_heads_to_f32, k, v, shape.head_dim * size_of::<f32>() as u32)
+            }
         };
         if shape.num_kv_heads > 0 {
             ensure_non_null(CONTEXT, "k_out", k_out)?;
@@ -945,7 +947,7 @@ impl FusedOps {
         let cfg = LaunchConfig {
             grid: [shape.num_q_heads + shape.num_kv_heads, tables.rows, 1],
             block: [(shape.head_dim / 2).next_multiple_of(32).clamp(32, DEFAULT_BLOCK_SIZE), 1, 1],
-            shared_mem_bytes: 0,
+            shared_mem_bytes: spread_bytes,
         };
         // SAFETY: Parameter order and types match both FUSED_HEADS kernels in kernels/fused_ops.cu.
         unsafe { function.launch(stream, cfg, &mut params) }

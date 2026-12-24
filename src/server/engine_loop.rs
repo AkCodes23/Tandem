@@ -4,11 +4,20 @@
 //! prompts still filling, so a long prompt never stalls the requests already producing tokens.
 //! Each sampled token is streamed to its client as soon as it exists.
 
+mod budget;
 mod failure;
 #[cfg(test)]
 mod failure_tests;
+#[cfg(test)]
+mod fault_tests;
+mod growth;
+#[cfg(test)]
+mod growth_tests;
 mod held;
 mod next_turn;
+mod pace;
+mod session;
+mod stop_texts;
 #[cfg(test)]
 mod waiting_tests;
 
@@ -19,11 +28,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::Result;
 use crate::grammar::{Constraint, GrammarCache};
-use crate::kv_cache::PagedKvManager;
+use crate::kv_cache::{KV_BLOCK_SIZE, PagedKvManager};
 use crate::model::dflash::DraftBlock;
 use crate::model::forward::{BatchRow, InferenceEngine, RowOutput};
 use crate::model::scratch::{MAX_BATCH_ROWS, MAX_LOGIT_ROWS};
-use crate::model::{StopReason, verify_round};
 use crate::prefix_store::{KvBlockIo, NoPrompts, Released, SavedPrompts};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::scheduler::{AdmissionDecision, BatcherStats, ContinuousBatcher, RequestId, StepPlan};
@@ -31,10 +39,14 @@ use crate::server::chat::{THINK_OPEN, ends_in_open_thinking};
 use crate::server::http::{
     CompletionRequest, EngineCommand, HealthSnapshot, ModelEntry, RejectInfo, StreamEvent,
 };
-use crate::server::prompt::build_prompt_tokens;
-use crate::speculative::{DraftConfig, PassCosts, RoundLimits, Speculator};
+use crate::server::prompt::{count_prompt, fit_prompt};
+use crate::speculative::{DraftConfig, PassCosts, PassSize, RoundLimits, Speculator};
 use crate::tokenizer::{TextStream, Tokenizer};
 use next_turn::NextTurn;
+use pace::Pace;
+use budget::ThinkingBudget;
+use session::{OutputRun, Sampled, Session};
+use stop_texts::StopTexts;
 
 /// A deadline that passed while the request was still generating.
 pub const FINISH_DEADLINE: &str = "deadline";
@@ -42,11 +54,13 @@ pub const FINISH_DEADLINE: &str = "deadline";
 pub const FINISH_STOP: &str = "stop";
 /// Generation hit `max_tokens` or the end of the context.
 pub const FINISH_LENGTH: &str = "length";
+pub const STATUS_OK: &str = "ok";
+pub const STATUS_SLOW: &str = "slow";
 
-const MAX_PROMPT_BYTES_PER_TOKEN: usize = 64;
 const WAITS_BEFORE_A_TURN: usize = 8;
 const MAX_COMMANDS_PER_STEP: usize = 32;
 const MIN_PREFILL_SAMPLE_ROWS: usize = 64;
+const MOST_USERS_WHO_ALL_DRAFT: usize = 2;
 
 /// What the serving loop needs from a model. `InferenceEngine` implements it, and tests use a
 /// fake so the scheduling can be exercised without a GPU.
@@ -169,76 +183,6 @@ pub struct LoopCounters {
     pub peak_batch_seqs: usize,
 }
 
-/// One client's generation state.
-struct Session {
-    sampler: Sampler,
-    text: TextStream,
-    /// Prompt followed by every token generated so far, for the repetition penalty.
-    history: Vec<u32>,
-    prompt_tokens: usize,
-    completion_tokens: usize,
-    max_tokens: usize,
-    drafter: Speculator,
-    owes_think_open: bool,
-    waits: usize,
-    events_tx: mpsc::Sender<StreamEvent>,
-    asked: Option<CompletionRequest>,
-}
-
-struct OutputRun {
-    req_id: RequestId,
-    draft: Vec<u32>,
-}
-
-impl Session {
-    fn sample_run<E: StepEngine>(
-        &mut self,
-        engine: &mut E,
-        run: &OutputRun,
-        first_row: usize,
-        counters: &mut LoopCounters,
-    ) -> Result<Vec<Sampled>> {
-        let Self { sampler, history, drafter, text, .. } = self;
-        let known = history.len();
-        let (accepted, stop) = verify_round(
-            &run.draft,
-            history,
-            |i, history| engine.sample_row(first_row + i, sampler, history),
-            |history| {
-                let stops = history.last().is_some_and(|&token| engine.tokenizer().is_stop_token(token));
-                stops.then_some(StopReason::EosToken)
-            },
-        )?;
-        self.completion_tokens += history.len() - known;
-        drafter.record(run.draft.len(), accepted);
-        if !run.draft.is_empty() {
-            counters.drafted_rows += run.draft.len() as u64;
-            counters.accepted_rows += accepted as u64;
-            engine.kv_mut().truncate_sequence(run.req_id.0, history.len() - 1)?;
-        }
-        let last = history.len() - 1;
-        let sampled = (known..history.len()).map(|at| {
-            let token = history[at];
-            let is_stop = stop.is_some() && at == last;
-            // A stop token ends the turn and never appears in the text.
-            let text = match is_stop {
-                true => String::new(),
-                false => text.push(engine.tokenizer(), token),
-            };
-            Sampled { req_id: run.req_id, token, text, is_stop }
-        });
-        Ok(sampled.collect())
-    }
-}
-
-/// One token produced in a step, with the text it completes.
-struct Sampled {
-    req_id: RequestId,
-    token: u32,
-    text: String,
-    is_stop: bool,
-}
-
 pub struct ServeLoop<E: StepEngine, K = NoPrompts> {
     engine: E,
     batcher: ContinuousBatcher,
@@ -251,11 +195,13 @@ pub struct ServeLoop<E: StepEngine, K = NoPrompts> {
     keeper: Option<K>,
     released: VecDeque<Released<EngineCommand>>,
     next_turns: VecDeque<NextTurn>,
+    pace: Pace,
 }
 
 impl<E: StepEngine> ServeLoop<E> {
     pub fn new(engine: E, batcher: ContinuousBatcher, config: LoopConfig) -> Self {
         Self {
+            pace: Pace::new(engine.is_hybrid()),
             engine,
             batcher,
             sessions: HashMap::new(),
@@ -283,6 +229,7 @@ impl<E: StepEngine> ServeLoop<E> {
             keeper,
             released: self.released,
             next_turns: self.next_turns,
+            pace: self.pace,
         }
     }
 }
@@ -371,6 +318,10 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
                 }
             }
             EngineCommand::Cancel { req_id } => self.cancel(req_id),
+            EngineCommand::CountTokens { request, reply_tx } => {
+                let (add_bos, limit) = (self.config.add_bos, self.context_limit());
+                let _ = reply_tx.send(count_prompt(self.engine.tokenizer(), &request, add_bos, limit));
+            }
             EngineCommand::Health { reply_tx } => {
                 let _ = reply_tx.send(self.health());
             }
@@ -394,7 +345,8 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         let kv = self.engine.kv();
         let total_blocks = kv.total_blocks().max(1);
         HealthSnapshot {
-            status: "ok".to_string(),
+            status: if self.pace.is_slow() { STATUS_SLOW } else { STATUS_OK }.to_string(),
+            slowdown: self.pace.slowdown(),
             active: self.batcher.active_count(),
             queued: self.batcher.queued_count(),
             kv_utilization_pct: (kv.active_blocks() as f64 / total_blocks as f64) * 100.0,
@@ -409,22 +361,18 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         }
     }
 
+    fn context_limit(&self) -> usize {
+        self.config.max_context.min(self.engine.kv().total_blocks() * KV_BLOCK_SIZE)
+    }
+
     /// Tokenizes the prompt once, builds the request's own sampler, and queues it.
     fn admit(
         &mut self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         events_tx: mpsc::Sender<StreamEvent>,
     ) -> std::result::Result<u64, RejectInfo> {
         let invalid = |reason: String| RejectInfo::Invalid { reason };
-        let max_context = self.config.max_context;
-        let max_bytes = max_context.saturating_mul(MAX_PROMPT_BYTES_PER_TOKEN);
-        if request.prompt_bytes() > max_bytes {
-            return Err(invalid(format!(
-                "prompt is larger than {max_bytes} bytes, which cannot fit the {max_context}-token context"
-            )));
-        }
-        let tokens = build_prompt_tokens(self.engine.tokenizer(), &request, self.config.add_bos)
-            .map_err(invalid)?;
+        let tokens = fit_prompt(self.engine.tokenizer(), &mut request, self.config.add_bos, self.context_limit())?;
         if tokens.is_empty() {
             return Err(invalid("prompt encoded to no tokens".to_string()));
         }
@@ -432,14 +380,7 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         if let Some(token) = tokens.iter().find(|&&token| token as usize >= vocab_size) {
             return Err(invalid(format!("token {token} is outside the model's {vocab_size}-token vocabulary")));
         }
-        let max_tokens = request.output_limit(tokens.len(), max_context);
-        if tokens.len().saturating_add(max_tokens) > max_context {
-            return Err(invalid(format!(
-                "prompt of {} tokens plus max_tokens {} exceeds the {max_context}-token context",
-                tokens.len(),
-                max_tokens
-            )));
-        }
+        let max_tokens = request.max_tokens;
         let owes_think_open = request.prompt.is_none() && ends_in_open_thinking(self.engine.tokenizer(), &tokens);
         let req_id = self
             .batcher
@@ -449,12 +390,17 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
             self.batcher.cancel(req_id, self.engine.kv_mut());
             invalid(err.to_string())
         })?;
+        let tokenizer = self.engine.tokenizer();
+        let thinks = request.prompt.is_none() && request.thinks_first(tokenizer);
+        let budget = thinks.then(|| ThinkingBudget::new(tokenizer, owes_think_open, max_tokens)).flatten();
         self.next_turns.retain(|turn| !turn.is_continued_by(&request));
         self.sessions.insert(
             req_id.0,
             Session {
                 sampler,
+                budget,
                 text: TextStream::new(),
+                stops: StopTexts::new(request.chat.stop.clone()).starting_in_thought(owes_think_open),
                 prompt_tokens: tokens.len(),
                 history: tokens,
                 completion_tokens: 0,
@@ -505,11 +451,13 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
             self.finish(req_id, FINISH_DEADLINE);
         }
 
+        self.grow_ahead();
         let plan = self.batcher.step_plan(self.engine.kv_mut());
         for failed in &plan.failed {
             self.send_error(failed.req_id, &failed.reason);
         }
         if plan.is_empty() {
+            self.end_requests_that_cannot_grow();
             self.read_ahead();
             return;
         }
@@ -543,7 +491,7 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
             self.batcher.commit_prefix(item.req_id, filled, self.engine.kv_mut());
         }
         let sampled = self.sample_runs(&runs);
-        self.observe_timing(&plan, forward_ms, sampled.len());
+        self.observe_timing(&plan, &runs, forward_ms, sampled.len());
         self.record_and_stream(sampled);
         self.counters.step_us += step_at.elapsed().as_micros() as u64;
     }
@@ -554,6 +502,7 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
             .saturating_sub(plan.decode.len())
             .min(MAX_BATCH_ROWS.saturating_sub(plan.row_count()));
         let mut other_rows = plan.decode.len().saturating_sub(1);
+        let counts_guesses = plan.decode.len() > MOST_USERS_WHO_ALL_DRAFT;
         let tokens: usize = plan.decode.iter().map(|item| item.pos + 1).sum();
         let mut drafts = Vec::with_capacity(plan.decode.len());
         for item in &plan.decode {
@@ -583,7 +532,7 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
                 .count();
             draft.truncate(fits);
             room -= draft.len();
-            other_rows += draft.len();
+            other_rows += if counts_guesses { draft.len() } else { 0 };
             drafts.push(draft);
         }
         Ok(drafts)
@@ -592,6 +541,7 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
     fn sample_runs(&mut self, runs: &[OutputRun]) -> Vec<Sampled> {
         let Self { engine, sessions, counters, grammars, .. } = self;
         let mut out = Vec::with_capacity(runs.len());
+        let mut failed = Vec::new();
         let mut first_row = 0;
         let mut order = Vec::with_capacity(runs.len());
         for run in runs {
@@ -616,16 +566,29 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
                     Ok(sampled) => out.extend(sampled),
                     Err(err) => {
                         let is_costly = session.sampler.constraint().is_some_and(Constraint::is_over_budget);
-                        let _ = session.events_tx.send(match is_costly {
-                            true => StreamEvent::Invalid { reason: err.to_string() },
-                            false => StreamEvent::Error { message: err.to_string() },
-                        });
-                        out.push(Sampled { req_id: run.req_id, token: 0, text: String::new(), is_stop: true });
+                        failed.push((run.req_id, err.to_string(), is_costly));
                     }
                 }
             }
         }
+        for (req_id, message, is_costly) in failed {
+            self.fail_request(req_id, message, is_costly);
+        }
         out
+    }
+
+    fn fail_request(&mut self, req_id: RequestId, message: String, is_costly: bool) {
+        let Some(session) = self.sessions.remove(&req_id.0) else {
+            return;
+        };
+        let _ = session.events_tx.send(match is_costly {
+            true => StreamEvent::Invalid { reason: message },
+            false => StreamEvent::Error { message },
+        });
+        match is_costly {
+            true => drop(self.batcher.cancel(req_id, self.engine.kv_mut())),
+            false => self.batcher.fail(req_id, self.engine.kv_mut()),
+        }
     }
 
     /// Records each token with the scheduler and sends its text on.
@@ -636,6 +599,9 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
                     .record_token(item.req_id, item.token, item.is_stop, self.engine.kv_mut());
             let is_marker = self.engine.tokenizer().is_marker_token(item.token);
             self.send_think_open(item.req_id);
+            if !item.before.is_empty() {
+                self.send(item.req_id, StreamEvent::Token { text: item.before, token_id: 0, is_marker: false });
+            }
             if !item.text.is_empty()
                 && !self.send(item.req_id, StreamEvent::Token { text: item.text, token_id: item.token, is_marker })
             {
@@ -679,15 +645,17 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         // Stopping part-way through a multi-byte character leaves bytes in the stream. Flushing
         // turns them into a replacement character, so the client sees every byte the model made.
         let tail = session.text.finish();
+        let tail = session.stops.push(tail).0 + &session.stops.release();
         if !tail.is_empty() {
             let _ = session.events_tx.send(StreamEvent::Token { text: tail, token_id: 0, is_marker: false });
         }
+        session.report_stop();
         let is_received = session.events_tx.send(StreamEvent::Done {
             finish_reason,
             prompt_tokens: session.prompt_tokens,
             completion_tokens: session.completion_tokens,
         });
-        if let Some(keeper) = &mut self.keeper {
+        if let Some(keeper) = self.keeper.as_mut().filter(|_| session.completion_tokens > 0) {
             keeper.remember(&session.history[..session.history.len().saturating_sub(1)]);
         }
         if let Some(asked) = session.asked.filter(|_| is_received.is_ok()) {
@@ -731,9 +699,18 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
     }
 
     /// Feeds the admission estimates from steps that measured one thing only.
-    fn observe_timing(&mut self, plan: &StepPlan, elapsed_ms: f64, new_tokens: usize) {
+    fn observe_timing(&mut self, plan: &StepPlan, runs: &[OutputRun], elapsed_ms: f64, new_tokens: usize) {
         let admission = self.batcher.admission_mut();
         if plan.prefill.is_empty() {
+            let lengths = || plan.decode.iter().zip(runs).map(|(item, run)| (item.pos + 1, run.draft.len()));
+            self.pace.saw_pass(
+                PassSize {
+                    rows: lengths().map(|(_, drafted)| 1 + drafted).sum(),
+                    sequence_tokens: lengths().map(|(known, drafted)| known + drafted).sum(),
+                    row_tokens: lengths().flat_map(|(known, drafted)| known..=known + drafted).sum(),
+                },
+                elapsed_ms,
+            );
             let tokens_per_request = new_tokens as f64 / plan.decode.len() as f64;
             admission.observe_decode_step(elapsed_ms / tokens_per_request.max(1.0));
             return;

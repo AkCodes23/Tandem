@@ -25,7 +25,7 @@ enum Family {
 }
 
 pub fn writes_every_chat(tokenizer: &Tokenizer) -> bool {
-    family_of(tokenizer) == Ok(Family::MiniCpm5)
+    matches!(family_of(tokenizer), Ok(Family::MiniCpm5 | Family::Qwen3))
 }
 
 fn family_of(tokenizer: &Tokenizer) -> Result<Family, String> {

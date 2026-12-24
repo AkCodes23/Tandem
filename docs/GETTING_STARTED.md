@@ -1,6 +1,6 @@
 # Getting started
 
-This page explains how to build, run and call TANDEM v0.1.0, which is in development. [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works, and [BENCHMARKS.md](BENCHMARKS.md) has the measurements.
+This page explains how to build, run and call TANDEM v0.2.0, which is in development. [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works, and [BENCHMARKS.md](BENCHMARKS.md) has the measurements.
 
 [Requirements](#requirements) · [Build](#build) · [Models](#models) · [Run and serve](#run-and-serve) · [Options](#options) · [HTTP API](#http-api) · [Benchmarks](#benchmarks) · [Troubleshooting](#troubleshooting)
 
@@ -73,7 +73,8 @@ Write an option and its value as two words: `--ctx 8192`, not `--ctx=8192`.
 | Option | Default for `run` | Default for `serve` | Meaning |
 |---|---|---|---|
 | `--model FILE` | required | required | The GGUF file |
-| `--ctx N` | 2048 | 2048 | Context in tokens, above 0. TANDEM cuts it to the model's own limit. In `serve`, all users share it. With the 8-bit KV cache, all layers of Qwen3-8B stay on the GPU up to 24,576 if about 7,000 MiB of GPU memory are free. With its drafter this was tested up to 12,288 |
+| `--ctx N` | 2048 | 2048 | Context in tokens, above 0. TANDEM cuts it to the model's own limit. In `serve`, all users share it. If a context does not fit beside the whole model on the GPU, TANDEM shortens it to what fits, down to half of N, and says so when it starts. Qwen3-8B with the 8-bit KV cache keeps about 25,000 tokens if about 7,000 MiB of GPU memory are free. With its drafter this was tested up to 12,288 |
+| `--full-context` | off | off | Keeps all of `--ctx` and runs layers on the CPU if they do not fit. `--gpu-layers` does the same |
 | `--kv-dtype T` | `auto` | `auto` | Format of the KV cache: `auto`, `fp16` or `q8_0`. `auto` picks `q8_0` only when that puts more layers on the GPU |
 | `--gpu-layers N` | as many as fit | as many as fit | Layers on the GPU, at most the number the model has |
 | `--vram-limit-mib N` | no limit | no limit | Most GPU memory the model may use, above 0 |
@@ -111,13 +112,17 @@ These options exist only for `serve`:
 ## HTTP API
 
 - `POST /v1/chat/completions` answers a chat, or continues a raw `prompt`.
+- `POST /v1/responses` is the OpenAI Responses API, for agents that use it. See [Agents](#agents).
+- `POST /v1/messages` is the Anthropic Messages API, and `POST /v1/messages/count_tokens` counts the tokens of such a request.
 - `GET /v1/models` names the loaded model.
-- `GET /health` shows the state and counters. It needs no key. If a key is set, clients without it see only the state.
+- `GET /health` shows the state and counters. It needs no key. If a key is set, clients without it see only the state. The state is `ok`, or `slow` when passes take at least 3 times as long as usual. `slowdown` is the exact factor.
+
+These are the fields of `/v1/chat/completions`:
 
 | Request field | Default | Notes |
 |---|---|---|
 | `messages` or `prompt` | one is required | Roles `system`, `developer`, `user`, `assistant`, `tool`. Text only |
-| `max_completion_tokens`, `max_tokens` | 256 | The first wins. 1024, or the room left, for tools, schemas and `enable_thinking` |
+| `max_completion_tokens`, `max_tokens` | 1024 | The first wins. 3072 with `enable_thinking` set to true. A higher limit than the context has room for is lowered to that room |
 | `temperature` | 0 | 0 to 2 |
 | `top_p`, `top_k` | 1, 0 | `top_p` above 0 and at most 1. `top_k` 0 is off |
 | `seed` | random | Whole number below 2^53 |
@@ -125,39 +130,71 @@ These options exist only for `serve`:
 | `deadline_ms` | `--deadline-ms` | At most 600000, or `--deadline-ms` if that is higher |
 | `response_format` | text | `text`, `json_object` or `json_schema` |
 | `tools`, `tool_choice`, `parallel_tool_calls` | none, `auto`, true | Function tools, for Qwen2.5 and Qwen3 only, at most 256 |
-| `chat_template_kwargs` | none | Only `enable_thinking` |
+| `chat_template_kwargs` | none | Only `enable_thinking`. Without it, a model that can think does so when the limit is at least 3072 tokens. TANDEM ends the thinking when 512 tokens are left for the answer, or a quarter of a limit under 2048 |
+| `stop` | none | One text or up to 16. The answer ends before the first of them |
+| `n` | 1 | Any other number is refused |
 | `model` | `default` | Not checked, only repeated in the reply |
 
-- **Fields without effect.** TANDEM ignores fields it does not know and gives no error. These include `stop`, `n`, `logprobs`, `frequency_penalty`, `presence_penalty` and `stream_options`.
+- **Fields without effect.** TANDEM ignores fields it does not know and gives no error. These include `logprobs`, `min_p`, `frequency_penalty`, `presence_penalty` and `stream_options`.
 - **Streaming.** Each event is a `chat.completion.chunk`. The last one has the finish reason and `usage`, and `data: [DONE]` follows it. An error before the first token comes as a normal HTTP error. A later error comes as an event with an `error` object.
 - **Finish reasons.** `stop`, `length`, `tool_calls`, or `deadline` when the time limit cut the answer.
+- **Stop texts and tools.** With `stop`, the arguments of a tool call are held back and sent together when they are complete.
 - **Schemas.** TANDEM refuses a schema in `response_format`, or in a tool with `strict: true`, that it cannot follow exactly. Unsupported keywords include `pattern`, `format` and number ranges on type `number`. TANDEM follows other tools loosely, and the header `X-Tandem-Schema-Relaxed` says what changed.
 
 | Status | Code | Reason |
 |---|---|---|
-| 400 | `invalid_payload`, `invalid_request`, `invalid_utf8`, `bad_request` | The request is wrong or does not fit the context |
+| 400 | `invalid_payload`, `invalid_request`, `invalid_utf8`, `bad_request` | The request is wrong |
+| 400 | `context_length_exceeded` | The prompt leaves no room for an answer in the context |
 | 401 | `invalid_api_key` | The key is missing or wrong |
 | 403 | `forbidden_origin` | The request came from another web site or used an unexpected host name |
 | 404, 405 | `not_found`, `method_not_allowed` | Wrong path or method |
-| 408, 413, 431 | `bad_request` | Too slow, body over 2 MiB, or headers over 16 KiB |
-| 429 | `rate_limit_exceeded` | Queue full, or the answer would miss its time limit. See `Retry-After` |
+| 408, 413, 431 | `bad_request` | The client was silent for 5 seconds or needed too long (5 seconds for the headers, 15 for the whole request), the body is over 2 MiB, or the headers are over 16 KiB |
+| 429 | `rate_limit_exceeded` | Queue full, or the request would miss its time limit. See `Retry-After` |
 | 500 | `generation_failed` | The engine failed while it computed the answer |
 | 503 | `connection_limit`, `engine_unavailable` | Too many connections, or the engine has stopped |
 
+### Agents
+
+`/v1/responses` and `/v1/messages` read text, function tools and tool results. Both can stream. Three agent programs were tried once each with Qwen3-8B and `--ctx 32768`:
+
+| Program | Address to set | What it did |
+|---|---|---|
+| Claude Code 2.1 | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` | Read a file, fixed a bug in it and answered, in 10 seconds. It ran with `--bare` and two tools, which keeps its prompt short |
+| OpenCode | A provider of the kind `@ai-sdk/openai-compatible` with `http://127.0.0.1:8080/v1` | The same task in 15 seconds. It uses `/v1/chat/completions` |
+| Codex 0.180 | A model provider with `base_url = "http://127.0.0.1:8080/v1"` and `wire_api = "responses"` | Answered a question. Its tools were not tried |
+
+These were small tasks. An 8B model makes more mistakes in long ones.
+
+| | `/v1/responses` | `/v1/messages` |
+|---|---|---|
+| Longest answer | `max_output_tokens`, or 8192 | `max_tokens`, or 1024 |
+| Thinking | Off with `reasoning.effort` set to `none`, otherwise as in a chat | Only with `thinking.type` set to `enabled` or `adaptive` |
+| Stop texts | `stop` | `stop_sequences` |
+| JSON schema | `text.format` | `output_config.format` |
+| Tools | `function`, and groups of them in a `namespace` | Tools with an `input_schema` |
+| Refused | `previous_response_id`, `conversation`, `background`, `custom` tools | `mcp_servers`, `container`, tools that the server would run |
+
+- **Nothing is stored.** Each request must carry the whole chat.
+- **Web search** tools are left out, because the server cannot search.
+- **Images and files** are refused with status 400.
+- **Key.** Clients can also send it as `x-api-key: KEY`.
+
+An agent sends long prompts with many tools, so start the server with a large context. If no key is set, any text works as the key.
+
 ### Safety
 
-With the default host, only programs on your own computer can connect. With an address that other machines can reach, for example `0.0.0.0`, TANDEM does not start without an API key. Clients send the key as `Authorization: Bearer KEY`. `TANDEM_API_KEY` is safer than `--api-key`, because other programs can read a command line.
+With the default host, only programs on your own computer can connect. With an address that other machines can reach, for example `0.0.0.0`, TANDEM does not start without an API key. Clients send the key as `Authorization: Bearer KEY` or `x-api-key: KEY`. `TANDEM_API_KEY` is safer than `--api-key`, because other programs can read a command line.
 
 The server has no TLS, so the key and all text cross the network unencrypted. Use a trusted network or an encrypted tunnel, such as a VPN.
 
 ### Examples
 
-`/no_think` tells Qwen3 to answer at once. The reply may start with an empty `<think></think>` pair. In Python, with the `openai` package:
+In Python, with the `openai` package:
 
 ```python
 from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="unused")
-messages = [{"role": "user", "content": "Name three rivers. /no_think"}]
+messages = [{"role": "user", "content": "Name three rivers."}]
 stream = client.chat.completions.create(model="default", messages=messages, max_tokens=400, stream=True)
 for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="")
@@ -167,7 +204,7 @@ In PowerShell:
 
 ```powershell
 $url = "http://127.0.0.1:8080/v1/chat/completions"
-$body = '{"messages":[{"role":"user","content":"Name three rivers. /no_think"}],"max_tokens":400}'
+$body = '{"messages":[{"role":"user","content":"Name three rivers."}],"max_tokens":400}'
 $reply = Invoke-RestMethod $url -Method Post -ContentType "application/json; charset=utf-8" -Body $body
 $reply.choices[0].message.content
 ```
@@ -191,10 +228,12 @@ Two scripts compare TANDEM with llama.cpp. They expect the files of a llama.cpp 
 | `Failed to load nvrtc64_130_0.dll` during the build | Install the CUDA 13.0 toolkit or set `CUDA_PATH` |
 | `failed to load DLL 'nvcuda.dll'` | Install the NVIDIA driver |
 | `out of VRAM: requested ... bytes, available ... bytes` | Close other GPU programs, or lower `--ctx` or `--gpu-layers` |
+| `the cache holds ... tokens and cannot grow` | Another program took the GPU memory that the KV cache planned to use. Close it and ask again, or lower `--ctx` |
 | `the main model needs ... MiB of GPU memory` | Lower `--ctx`, close other GPU programs, or leave out `--draft-model` |
 | `Refusing unsafe Windows pagefile overflow` | Free main memory or use a smaller model |
-| `prompt of ... tokens plus max_tokens ... exceeds the ...-token context` | Raise `--ctx` or lower `max_tokens` |
-| `projected finish ... ms exceeds deadline ... ms` | Lower `max_tokens` or raise `deadline_ms` |
+| `prompt is too long: ... tokens > ... maximum` | Raise `--ctx`, or shorten the chat |
+| `projected finish ... ms exceeds deadline ... ms` | Lower `max_tokens`, raise `deadline_ms`, or try again when fewer requests run |
+| `projected first token ... ms exceeds deadline ... ms` | Try again when fewer prompts wait |
 | `the GPU failed and the server must be restarted` | Start the server again |
 | `prompts are not saved in this run` | The rest of the line gives the reason, such as another server using the folder |
 

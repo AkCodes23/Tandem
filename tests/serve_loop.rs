@@ -5,6 +5,7 @@
 //! published before its forward pass, or a shared block written twice all change that token, so
 //! these tests compare generated text and not just row counts.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -22,8 +23,12 @@ use tandem::json::parse_json;
 use tandem::server::parse_completion_request;
 use tandem::server::prompt::build_prompt_tokens;
 use tandem::DraftConfig;
+use tandem::speculative::PassSize;
 use tandem::tensor::DType;
 use tandem::tokenizer::{PreTokenizerStyle, TokenType, Tokenizer, TokenizerKind};
+
+#[path = "serve_loop/fair_share.rs"]
+mod fair_share;
 
 const VOCAB: usize = 64;
 const IM_START: u32 = 2;
@@ -115,7 +120,10 @@ struct FakeEngine {
     repeat_every: Option<usize>,
     drafter_is_right: Option<bool>,
     drafter_fails: bool,
+    right_guesses: Option<usize>,
     blocks_drafted: usize,
+    drafted_by_seq: BTreeMap<u64, usize>,
+    spent: f32,
 }
 
 impl FakeEngine {
@@ -133,7 +141,10 @@ impl FakeEngine {
             repeat_every: None,
             drafter_is_right: None,
             drafter_fails: false,
+            right_guesses: None,
             blocks_drafted: 0,
+            drafted_by_seq: BTreeMap::new(),
+            spent: 0.0,
         }
     }
 
@@ -169,6 +180,23 @@ impl FakeEngine {
         Ok(digest_token(seen.into_iter()))
     }
 
+    fn count_drafts(&mut self, rows: &[BatchRow]) {
+        let mut users: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        for row in rows {
+            let (outputs, end) = users.entry(row.seq).or_default();
+            *outputs += usize::from(row.output != RowOutput::Nothing);
+            *end = (*end).max(row.pos + 1);
+        }
+        for (seq, (outputs, _)) in &users {
+            *self.drafted_by_seq.entry(*seq).or_default() += outputs.saturating_sub(1);
+        }
+        self.spent += self.pass_costs().pass(PassSize {
+            rows: rows.len(),
+            sequence_tokens: users.values().map(|(_, end)| end).sum(),
+            row_tokens: rows.iter().map(|row| row.pos + 1).sum(),
+        });
+    }
+
     fn check_limits(&self, rows: &[BatchRow]) -> Result<()> {
         let bad = |reason: String| Err(TandemError::invalid_input("FakeEngine", reason));
         let logit_rows = rows.iter().filter(|r| r.output != RowOutput::Nothing).count();
@@ -200,6 +228,7 @@ impl StepEngine for FakeEngine {
 
     fn draft_block(&mut self, seq: u64, token: u32, pos: usize) -> Result<Option<DraftBlock>> {
         self.blocks_drafted += 1;
+        self.spent += self.pass_costs().block();
         if self.drafter_fails {
             return Err(TandemError::invalid_input("FakeEngine::draft_block", "the drafter failed"));
         }
@@ -210,11 +239,13 @@ impl StepEngine for FakeEngine {
         }
         seen.reverse();
         let is_right = self.drafter_is_right == Some(true);
-        for _ in 0..15 {
+        let right_guesses = self.right_guesses.unwrap_or(15);
+        for guess in 0..15 {
             let next = digest_token(seen.iter().copied());
-            seen.push(if is_right { next } else { FIRST_NORMAL + (next + 1) % 32 });
+            seen.push(if is_right && guess < right_guesses { next } else { FIRST_NORMAL + (next + 1) % 32 });
         }
-        Ok(Some(DraftBlock { tokens: seen.split_off(pos + 1), chances: vec![0.95; 15] }))
+        let chance = self.right_guesses.map_or(0.95, |right| right as f32 / (right + 1) as f32);
+        Ok(Some(DraftBlock { tokens: seen.split_off(pos + 1), chances: vec![chance; 15] }))
     }
 
     fn forward_rows(&mut self, rows: &[BatchRow]) -> Result<()> {
@@ -224,6 +255,7 @@ impl StepEngine for FakeEngine {
         }
         self.check_limits(rows)?;
         self.rows_run += rows.len();
+        self.count_drafts(rows);
         for row in rows {
             let (block, offset) = self.cell(row.seq, row.pos)?;
             self.cells[block][offset] = row.token;
@@ -347,6 +379,7 @@ fn collect(client: &Client) -> (String, String) {
             StreamEvent::Invalid { reason: r } => reason = format!("error: {r}"),
             StreamEvent::Error { message } => reason = format!("error: {message}"),
             StreamEvent::Rejected { reason: r, .. } => reason = format!("rejected: {r}"),
+            StreamEvent::Stopped { .. } => {}
         }
     }
     (text, reason)
@@ -418,6 +451,55 @@ fn a_draft_model_changes_the_steps_but_not_the_text() {
         assert_eq!(plain, wrong, "{users} users");
         assert!(right_steps * 2 < plain_steps, "{users} users: {right_steps} steps against {plain_steps}");
         assert!(wrong_blocks > 0 && right_blocks > 0);
+    }
+}
+
+struct Served {
+    texts: Vec<(String, String)>,
+    drafted_together: Vec<usize>,
+    cost: f32,
+}
+
+fn serve_with_right_guesses(users: usize, right_guesses: Option<usize>) -> Served {
+    let prompts = ["t10 t11 t12", "t20 t21 t22", "t30 t31 t32", "t40 t41 t42"];
+    let mut h = drafting_harness(256, 8, DraftConfig::STANDARD);
+    h.serve.engine_mut().drafter_is_right = right_guesses.map(|_| true);
+    h.serve.engine_mut().right_guesses = right_guesses;
+    let clients = prompts[..users].iter().map(|prompt| submit(&h.tx, request(prompt, 300))).collect();
+    h.serve.drain_commands(&h.rx);
+    h.serve.step();
+    while h.serve.health().active == users {
+        h.serve.step();
+    }
+    let drafted_together = h.serve.engine().drafted_by_seq.values().copied().collect();
+    let texts = drain(&mut h, clients, 2000);
+    Served { texts, drafted_together, cost: h.serve.engine().spent }
+}
+
+#[test]
+fn the_second_of_two_users_gets_drafts_as_often_as_the_first() {
+    let plain = serve_with_right_guesses(2, None);
+    for right_guesses in [2, 3, 5, 8] {
+        let Served { texts, drafted_together, .. } = serve_with_right_guesses(2, Some(right_guesses));
+        assert_eq!(texts, plain.texts);
+        assert!(
+            drafted_together[1] * 2 > drafted_together[0],
+            "{right_guesses} right guesses: {drafted_together:?} drafted rows per user"
+        );
+    }
+}
+
+#[test]
+fn drafts_that_barely_pay_cost_four_users_nothing() {
+    let plain = serve_with_right_guesses(4, None);
+    for right_guesses in [1, 2] {
+        let Served { texts, drafted_together, cost } = serve_with_right_guesses(4, Some(right_guesses));
+        assert_eq!(texts, plain.texts);
+        assert!(
+            cost < plain.cost * 1.02,
+            "{right_guesses} right guesses: {cost} against {} without drafts, {drafted_together:?}",
+            plain.cost
+        );
     }
 }
 
@@ -566,17 +648,22 @@ fn an_expired_deadline_finishes_the_request_and_frees_its_kv() {
 }
 
 #[test]
-fn a_request_too_large_for_the_pool_is_reported_to_its_client() {
-    // Four blocks hold 64 tokens, far less than this request asks for.
-    let mut h = harness(4, 8);
-    let client = submit(&h.tx, request("t10 t11", 512));
+fn a_limit_above_the_pool_is_cut_and_a_prompt_above_it_is_refused() {
+    const POOL_TOKENS: usize = 64;
+    let prompt = "t10 t11";
+    let mut h = harness(POOL_TOKENS / 16, 8);
+    let client = submit(&h.tx, request(prompt, 512));
     h.serve.drain_commands(&h.rx);
-    let rejected = client.reply.try_recv().expect("reply");
-    match rejected {
-        Err(RejectInfo::Invalid { reason }) | Err(RejectInfo::Overloaded { reason, .. }) => {
-            assert!(!reason.is_empty());
-        }
-        other => panic!("an impossible request must be refused, got {other:?}"),
+    (0..2 * POOL_TOKENS).for_each(|_| h.serve.step());
+    let used = build_prompt_tokens(&fake_tokenizer(), &request(prompt, 1), false).expect("prompt").len();
+    let (tokens, reason) = collect(&client);
+    assert_eq!((tokens.matches('t').count(), reason.as_str()), (POOL_TOKENS - used, FINISH_LENGTH));
+
+    let refused = submit(&h.tx, request(&"t10 ".repeat(POOL_TOKENS), 512));
+    h.serve.drain_commands(&h.rx);
+    match refused.reply.try_recv().expect("reply") {
+        Err(RejectInfo::TooLong { reason }) => assert!(reason.ends_with("tokens > 48 maximum"), "{reason}"),
+        other => panic!("a prompt above the pool must be refused, got {other:?}"),
     }
 }
 
@@ -586,7 +673,7 @@ fn an_oversized_prompt_is_refused_by_its_byte_length() {
     let client = submit(&h.tx, request(&"t10 ".repeat(100_000), 8));
     h.serve.drain_commands(&h.rx);
     match client.reply.try_recv().expect("reply") {
-        Err(RejectInfo::Invalid { reason }) => assert!(reason.contains("bytes"), "{reason}"),
+        Err(RejectInfo::TooLong { reason }) => assert!(reason.contains("bytes"), "{reason}"),
         other => panic!("an oversized prompt must be refused, got {other:?}"),
     }
 }
@@ -654,7 +741,9 @@ fn thinking_that_the_prompt_opened_reaches_the_client_with_its_marker() {
     let events = |messages: Vec<ChatMessage>, prompt: Option<String>| {
         let mut h = harness(64, 4);
         h.serve.engine_mut().tokenizer = thinking_tokenizer();
-        let client = submit(&h.tx, CompletionRequest { messages, prompt, ..request("", 4) });
+        let thinking = prompt.is_none().then_some(true);
+        let chat = ChatOptions { thinking, ..ChatOptions::default() };
+        let client = submit(&h.tx, CompletionRequest { messages, prompt, chat, ..request("", 4) });
         h.serve.drain_commands(&h.rx);
         (0..20).for_each(|_| h.serve.step());
         let events = client.events.try_iter().filter_map(|event| match event {
@@ -669,6 +758,43 @@ fn thinking_that_the_prompt_opened_reaches_the_client_with_its_marker() {
     assert_eq!(chat.iter().filter(|(text, _)| text == "<think>").count(), 1);
     let raw = events(Vec::new(), Some("t40 <think>\n".to_string()));
     assert!(!raw.is_empty() && raw.iter().all(|(text, _)| text != "<think>"), "{raw:?}");
+}
+
+#[test]
+fn a_stop_text_does_not_end_a_reply_inside_its_thought() {
+    let run = |stop: Vec<String>| {
+        let mut h = harness(64, 4);
+        h.serve.engine_mut().tokenizer = thinking_tokenizer();
+        let chat = ChatOptions { thinking: Some(true), stop, ..ChatOptions::default() };
+        let messages = vec![ChatMessage::new("user", "t40 t41")];
+        let client = submit(&h.tx, CompletionRequest { messages, prompt: None, chat, ..request("", 6) });
+        h.serve.drain_commands(&h.rx);
+        (0..20).for_each(|_| h.serve.step());
+        collect(&client)
+    };
+    let free = run(Vec::new());
+    let thought = free.0.strip_prefix("<think>\n").expect("thought");
+    assert!(!thought.contains("</think>"), "{thought:?}");
+    let word = thought.split(' ').find(|word| word.len() > 1).expect("word").to_string();
+    assert_eq!(run(vec![word]), free);
+}
+
+#[test]
+fn a_thought_marker_passes_whole_under_a_stop_text_that_it_ends_like() {
+    for stop in [">>>", "\n\n"] {
+        let mut h = harness(64, 4);
+        h.serve.engine_mut().tokenizer = thinking_tokenizer();
+        let chat = ChatOptions { thinking: Some(true), stop: vec![stop.to_string()], ..ChatOptions::default() };
+        let messages = vec![ChatMessage::new("user", "t40 t41")];
+        let client = submit(&h.tx, CompletionRequest { messages, prompt: None, chat, ..request("", 200) });
+        h.serve.drain_commands(&h.rx);
+        (0..260).for_each(|_| h.serve.step());
+        let markers: Vec<String> = client.events.try_iter().filter_map(|event| match event {
+            StreamEvent::Token { text, is_marker: true, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(markers, ["<think>", "</think>"], "{stop:?}");
+    }
 }
 
 #[test]
@@ -1109,4 +1235,27 @@ fn a_request_refused_by_a_full_queue_costs_no_grammar_work() {
         assert!(matches!(answer, Ok(Err(RejectInfo::Overloaded { .. }))), "{answer:?}");
     }
     assert!(health.try_recv().is_ok(), "health waits behind refused requests");
+}
+
+#[test]
+fn counted_tokens_are_the_prompt_tokens_of_the_same_request() {
+    use std::sync::Arc;
+    use tandem::server::{ChannelBackend, HttpServer, ServerConfig};
+    let Harness { mut serve, tx, rx } = harness(64, 4);
+    let worker = std::thread::spawn(move || serve.run(&rx).expect("a clean end"));
+    let config = ServerConfig { bind_addr: "127.0.0.1:0".to_string(), ..ServerConfig::default() };
+    let mut server = HttpServer::start(config, Arc::new(ChannelBackend::new(tx.clone()))).expect("http server");
+    let body = r#"{"max_tokens":4,"system":"t40","messages":[{"role":"user","content":"t41 t42 t43"}]}"#;
+    let ask = |path: &str| {
+        let head = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}", body.len());
+        let answer = http_request(server.local_addr(), &format!("{head}\r\n\r\n{body}"));
+        let tail = answer.split_once(r#""input_tokens":"#).unwrap_or_else(|| panic!("{answer}")).1;
+        tail.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<usize>().expect("a number")
+    };
+    let counted = ask("/v1/messages/count_tokens");
+    assert!(counted > 3);
+    assert_eq!(counted, ask("/v1/messages"));
+    server.shutdown();
+    tx.send(EngineCommand::Shutdown).expect("shutdown");
+    worker.join().expect("engine thread");
 }

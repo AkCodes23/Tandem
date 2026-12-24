@@ -4,7 +4,7 @@ use crate::speculative::costs::{PassCosts, PassSize};
 use crate::speculative::{DEFAULT_MAX_DRAFT_TOKENS, DraftConfig, LONGEST_COPY, NgramSpeculator};
 
 const MEMORY: f32 = 0.85;
-const FIRST_KEPT: f32 = 3.0;
+const FIRST_PROMISED: f32 = 2.0;
 const FIRST_SENT: f32 = 7.0;
 const FIRST_ROUNDS: f32 = 2.0;
 const FIRST_WAIT: usize = 16;
@@ -46,7 +46,7 @@ struct Round {
     source: Source,
     others: f32,
     cost: f32,
-    predicted: f32,
+    promised: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +61,7 @@ pub struct Speculator {
     context: NgramSpeculator,
     longest_copy: usize,
     has_model: bool,
-    kept: Average,
+    promised: Average,
     sent: Average,
     trust: Average,
     pace: Option<Average>,
@@ -75,7 +75,7 @@ pub struct Speculator {
 
 struct Offer {
     draft: Vec<u32>,
-    kept: f32,
+    promised: f32,
     gain: f32,
 }
 
@@ -85,7 +85,7 @@ impl Speculator {
             context: NgramSpeculator::new(config, split_model),
             longest_copy: config.longest_copy,
             has_model: has_model && config.is_enabled(),
-            kept: Average::new(FIRST_KEPT, FIRST_ROUNDS),
+            promised: Average::new(FIRST_PROMISED, FIRST_ROUNDS),
             sent: Average::new(0.0, 0.0),
             trust: Average::new(1.0, TRUST_WEIGHT),
             pace: None,
@@ -131,7 +131,7 @@ impl Speculator {
         let others = limits.other_rows as f32;
         let pace = self.pace.map_or(plain_size.rows as f32 / pass(0), Average::value);
         let gain = |kept: f32, cost: f32| others + kept - pace * cost;
-        let plain = Offer { draft: Vec::new(), kept: 0.0, gain: gain(1.0, pass(0)) };
+        let plain = Offer { draft: Vec::new(), promised: 0.0, gain: gain(1.0, pass(0)) };
         let context = self.context_offer(history, limits.budget, pass, gain);
         let best = if context.gain > plain.gain { context } else { plain };
 
@@ -141,11 +141,11 @@ impl Speculator {
             let block = self.extended(block, history, limits.budget);
             let offer = self.model_offer(&block, limits.budget, pass, gain);
             let cost = costs.block() + pass(offer.draft.len());
-            self.round = Some(Round { source: Source::Model, others, cost, predicted: offer.kept });
+            self.round = Some(Round { source: Source::Model, others, cost, promised: offer.promised });
             return Ok(offer.draft);
         }
         let source = if best.draft.is_empty() { Source::Nothing } else { Source::Context };
-        self.round = Some(Round { source, others, cost: pass(best.draft.len()), predicted: best.kept });
+        self.round = Some(Round { source, others, cost: pass(best.draft.len()), promised: best.promised });
         Ok(best.draft)
     }
 
@@ -162,18 +162,18 @@ impl Speculator {
             return;
         }
         let kept = (accepted + 1) as f32;
-        let Some(Round { source, others, cost, predicted }) = self.round.take() else {
+        let Some(Round { source, others, cost, promised }) = self.round.take() else {
             return;
         };
         match source {
             Source::Nothing => {}
             Source::Context => self.context.record(drafted, accepted),
             Source::Model => {
-                let of_the_drafter = |tokens: usize| tokens.min(DEFAULT_MAX_DRAFT_TOKENS) as f32;
-                self.kept = self.kept.with(of_the_drafter(accepted) + 1.0, 1.0, MEMORY);
-                self.sent = self.sent.with(of_the_drafter(drafted), 1.0, MEMORY);
+                let of_the_drafter = |tokens: f32| tokens.min(DEFAULT_MAX_DRAFT_TOKENS as f32);
+                self.promised = self.promised.with(of_the_drafter(promised), 1.0, MEMORY);
+                self.sent = self.sent.with(of_the_drafter(drafted as f32), 1.0, MEMORY);
                 if drafted > 0 {
-                    self.trust = self.trust.with(accepted as f32, predicted, TRUST_MEMORY);
+                    self.trust = self.trust.with(accepted as f32, promised, TRUST_MEMORY);
                 }
             }
         }
@@ -190,7 +190,8 @@ impl Speculator {
     ) -> bool {
         let usual_tokens = if self.sent.weight > 0.0 { self.sent.value() } else { FIRST_SENT };
         let usual_cost = block_cost + pass(usual_tokens.round() as usize);
-        if gain(self.kept.value(), usual_cost) > best.gain {
+        let usual_kept = 1.0 + self.trusted_share() * self.promised.value();
+        if gain(usual_kept, usual_cost) > best.gain {
             (self.waited, self.wait) = (0, FIRST_WAIT);
             return true;
         }
@@ -213,6 +214,10 @@ impl Speculator {
         let (tokens, chance) = self.context.offer(history, budget);
         let kept = |size: usize| (1..=size).map(|i| chance.powi(i as i32)).sum::<f32>();
         best_size(tokens, kept, cost, gain)
+    }
+
+    fn trusted_share(&self) -> f32 {
+        self.trust.value().min(1.0)
     }
 
     fn longest_draft(&self, other_rows: usize) -> usize {
@@ -241,7 +246,7 @@ impl Speculator {
         cost: impl Fn(usize) -> f32,
         gain: impl Fn(f32, f32) -> f32,
     ) -> Offer {
-        let trust = self.trust.value().min(1.0);
+        let trust = self.trusted_share();
         let reach: Vec<f32> = block
             .chances
             .iter()
@@ -251,7 +256,9 @@ impl Speculator {
             })
             .collect();
         let tokens = block.tokens.iter().copied().take(budget).collect();
-        best_size(tokens, |size| trust * reach[..size].iter().sum::<f32>(), cost, gain)
+        let promised = |size: usize| reach[..size].iter().sum::<f32>();
+        let offer = best_size(tokens, |size| trust * promised(size), cost, gain);
+        Offer { promised: promised(offer.draft.len()), ..offer }
     }
 }
 
@@ -268,7 +275,7 @@ fn best_size(
         .map(offer)
         .fold(offer(0), |best, next| if next.2 > best.2 { next } else { best });
     tokens.truncate(size);
-    Offer { draft: tokens, kept, gain }
+    Offer { draft: tokens, promised: kept, gain }
 }
 
 #[cfg(test)]
@@ -321,6 +328,35 @@ mod tests {
             spent += if ran { costs.block() } else { 0.0 };
         }
         assert!(spent < plain * 1.03, "{spent} against {plain}");
+    }
+
+    #[test]
+    fn trust_settles_at_the_share_of_the_promised_tokens_that_is_kept() {
+        let costs = PassCosts::new(false);
+        let mut spec = speculator();
+        for round in 0..200 {
+            let draft = spec.propose(&fresh_text(100 + round), ALONE, &costs, || Ok(Some(block(0.95)))).expect("propose");
+            let promised = spec.round.expect("a round").promised;
+            spec.record(draft.len(), (promised / 2.0).round() as usize);
+        }
+        let trust = spec.trust.value();
+        assert!((trust - 0.5).abs() < 0.05, "{trust} instead of 0.5");
+    }
+
+    #[test]
+    fn one_unlucky_stretch_does_not_stop_a_drafter_that_pays() {
+        let costs = PassCosts::new(false);
+        let mut spec = speculator();
+        let mut runs = 0;
+        for round in 0..120 {
+            let draft = spec.propose(&fresh_text(100 + round), ALONE, &costs, || {
+                runs += 1;
+                Ok(Some(block(0.6)))
+            });
+            let drafted = draft.expect("propose").len();
+            spec.record(drafted, if round % 12 < 6 { 0 } else { drafted.min(3) });
+        }
+        assert!(runs > 110, "the drafter ran in {runs} of 120 rounds");
     }
 
     #[test]
@@ -466,9 +502,9 @@ mod tests {
         let pass = |tokens: usize| costs.pass(size.with_draft(tokens, 100));
         let offer = spec.model_offer(&extended, 23, pass, |kept, cost| kept - cost / pass(0));
         assert_eq!(offer.draft.len(), 23);
-        spec.round = Some(Round { source: Source::Model, others: 0.0, cost: 20.0, predicted: offer.kept });
+        spec.round = Some(Round { source: Source::Model, others: 0.0, cost: 20.0, promised: offer.promised });
         spec.record(23, 23);
-        assert!(spec.sent.value() <= 15.0 && spec.kept.value() <= 16.0, "{:?} {:?}", spec.sent, spec.kept);
+        assert!(spec.sent.value() <= 15.0 && spec.promised.value() <= 15.0, "{:?} {:?}", spec.sent, spec.promised);
     }
 
     #[test]

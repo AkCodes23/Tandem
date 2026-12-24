@@ -1,0 +1,121 @@
+{
+ "model": "qwen3-8b",
+ "max_tokens": 4096,
+ "system": [
+  {
+   "type": "text",
+   "text": "You are a test assistant. This system text is our own.",
+   "cache_control": {
+    "type": "ephemeral"
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "\"Fix the bug in calc.py, then say done.\"",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ]
+  }
+ ],
+ "tools": [
+  {
+   "name": "bash",
+   "description": "A description in our own words.",
+   "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "command": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "timeout": {
+      "minimum": -9007199254740991,
+      "exclusiveMinimum": 0,
+      "type": "integer",
+      "maximum": 9007199254740991,
+      "description": "A description in our own words."
+     },
+     "workdir": {
+      "type": "string",
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "command"
+    ]
+   }
+  },
+  {
+   "name": "edit",
+   "description": "A description in our own words.",
+   "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "filePath": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "oldString": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "newString": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "replaceAll": {
+      "type": "boolean",
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "filePath",
+     "oldString",
+     "newString"
+    ]
+   }
+  },
+  {
+   "name": "read",
+   "description": "A description in our own words.",
+   "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "filePath": {
+      "type": "string",
+      "description": "A description in our own words."
+     },
+     "offset": {
+      "minimum": 0,
+      "type": "integer",
+      "maximum": 9007199254740991,
+      "description": "A description in our own words."
+     },
+     "limit": {
+      "minimum": 0,
+      "type": "integer",
+      "maximum": 9007199254740991,
+      "description": "A description in our own words."
+     }
+    },
+    "required": [
+     "filePath"
+    ]
+   }
+  }
+ ],
+ "tool_choice": {
+  "type": "auto"
+ },
+ "stream": true
+}

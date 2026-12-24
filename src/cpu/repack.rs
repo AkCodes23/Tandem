@@ -18,46 +18,43 @@ pub(super) struct WeightTile<'a> {
 
 impl<'a> WeightTile<'a> {
     fn blocks<const BYTES: usize>(&self, index: usize, count: usize) -> impl Iterator<Item = (usize, &'a [u8])> {
-        let first = self.first_row * self.row_bytes + index * BYTES;
         let next_tile = ((self.first_row + TILE_ROWS) * self.row_bytes + index * BYTES * TILE_ROWS) / CACHE_LINE;
         let lines = (count * BYTES).div_ceil(CACHE_LINE);
-        let (w, row_bytes) = (self.w, self.row_bytes);
-        (0..self.rows).map(move |r| {
+        let start = self.w.as_ptr();
+        self.plain_blocks::<BYTES>(index, count).inspect(move |(r, _)| {
             for line in 0..lines {
                 let at = next_tile * CACHE_LINE + r * count * BYTES + line * CACHE_LINE;
                 // SAFETY: a prefetch never faults, whatever the address.
-                unsafe { _mm_prefetch::<_MM_HINT_T1>(w.as_ptr().wrapping_add(at).cast()) };
+                unsafe { _mm_prefetch::<_MM_HINT_T1>(start.wrapping_add(at).cast()) };
             }
-            (r, &w[first + r * row_bytes..][..count * BYTES])
         })
+    }
+
+    fn plain_blocks<const BYTES: usize>(&self, index: usize, count: usize) -> impl Iterator<Item = (usize, &'a [u8])> {
+        let first = self.first_row * self.row_bytes + index * BYTES;
+        let (w, row_bytes) = (self.w, self.row_bytes);
+        (0..self.rows).map(move |r| (r, &w[first + r * row_bytes..][..count * BYTES]))
     }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c")]
-pub(super) fn unpack_q4_k(tile: &WeightTile<'_>, base: usize, codes: &mut [__m512i], scales: &mut [__m512]) {
-    let nibble = _mm512_set1_epi8(0x0F);
-    let groups = codes.chunks_exact_mut(GROUP_UNITS * UNIT_VECS).zip(scales.chunks_exact_mut(GROUP_UNITS * 4));
-    for (group, (codes, scales)) in groups.enumerate() {
-        let mut packed = [[_mm512_setzero_si512(); TILE_ROWS]; 2];
+pub(super) fn gather_q4_k(tile: &WeightTile<'_>, base: usize, codes: &mut [__m512i], scales: &mut [__m512]) {
+    let halves = codes.as_chunks_mut::<TILE_ROWS>().0.as_chunks_mut::<2>().0;
+    for (group, ([first, second], scales)) in halves.iter_mut().zip(scales.chunks_exact_mut(TILE_ROWS)).enumerate() {
         let mut factors = [_mm512_setzero_si512(); TILE_ROWS];
-        for (r, block) in tile.blocks::<Q4_K_BLOCK_BYTES>(base / 256 + group, 1) {
-            packed[0][r] = load(&block[16..]);
-            packed[1][r] = load(&block[80..]);
+        for (r, block) in tile.plain_blocks::<Q4_K_BLOCK_BYTES>(base / 256 + group, 1) {
+            first[r] = load(&block[16..]);
+            second[r] = load(&block[80..]);
             factors[r] = _mm512_castps_si512(q4_k_factors(block));
         }
+        for r in tile.rows..TILE_ROWS {
+            (first[r], second[r]) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+        }
+        transpose16x16(first);
+        transpose16x16(second);
         transpose16x16(&mut factors);
         for (scale, factor) in scales.iter_mut().zip(factors) {
             *scale = _mm512_castsi512_ps(factor);
-        }
-        for (packed, codes) in packed.iter_mut().zip(codes.chunks_exact_mut(2 * UNIT_VECS)) {
-            transpose16x16(packed);
-            for (packed, codes) in packed.chunks_exact(UNIT_VECS / 2).zip(codes.chunks_exact_mut(UNIT_VECS)) {
-                let (low, high) = codes.split_at_mut(UNIT_VECS / 2);
-                for ((low, high), packed) in low.iter_mut().zip(high).zip(packed) {
-                    *low = _mm512_and_si512(*packed, nibble);
-                    *high = _mm512_and_si512(_mm512_srli_epi16::<4>(*packed), nibble);
-                }
-            }
         }
     }
 }
@@ -78,8 +75,8 @@ pub(super) fn unpack_q6_k(tile: &WeightTile<'_>, base: usize, codes: &mut [__m51
     let nibble = _mm512_set1_epi8(0x0F);
     let top = _mm512_set1_epi8(0x30);
     let groups = codes.chunks_exact_mut(GROUP_UNITS * UNIT_VECS).zip(scales.chunks_exact_mut(GROUP_UNITS * 5));
+    let mut low = [[_mm512_setzero_si512(); TILE_ROWS]; 2];
     for (group, (codes, scales)) in groups.enumerate() {
-        let mut low = [[_mm512_setzero_si512(); TILE_ROWS]; 2];
         let mut high = [_mm512_setzero_si512(); TILE_ROWS];
         let mut factors = [_mm512_setzero_si512(); TILE_ROWS];
         let mut heads = [0.0f32; TILE_ROWS];

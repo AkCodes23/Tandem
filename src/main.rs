@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use tandem::model::KvDType;
+use tandem::model::{KvDType, StopReason};
 use tandem::model::scratch::{MAX_BATCH_SEQS, MAX_LOGIT_ROWS};
 use tandem::model::dflash::{DraftFile, DraftModel};
 use tandem::prefix_store::{Opened, PromptKeeper, StoreOptions, fingerprint_around, store_key};
@@ -67,6 +67,7 @@ enum CliCommand {
         gpu_layers: Option<usize>,
         vram_limit_mib: Option<usize>,
         vram_reserve_mib: usize,
+        full_context: bool,
         draft_model: Option<String>,
         temp: f32,
         top_k: usize,
@@ -89,6 +90,7 @@ enum CliCommand {
         gpu_layers: Option<usize>,
         vram_limit_mib: Option<usize>,
         vram_reserve_mib: usize,
+        full_context: bool,
         draft_model: Option<String>,
         draft_tokens: usize,
         prompt_store: Option<StoreOptions>,
@@ -205,6 +207,7 @@ fn main() -> ExitCode {
             gpu_layers,
             vram_limit_mib,
             vram_reserve_mib,
+            full_context,
             draft_model,
             temp,
             top_k,
@@ -239,7 +242,7 @@ fn main() -> ExitCode {
                 kv_dtype,
                 l2_window_mib,
                 gpu_layers,
-                vram_request(vram_limit_mib, vram_reserve_mib),
+                vram_request(vram_limit_mib, vram_reserve_mib, full_context),
                 draft_model.as_deref(),
                 &options,
                 draft,
@@ -302,6 +305,7 @@ fn main() -> ExitCode {
             gpu_layers,
             vram_limit_mib,
             vram_reserve_mib,
+            full_context,
             draft_model,
             draft_tokens,
             prompt_store,
@@ -317,7 +321,7 @@ fn main() -> ExitCode {
             kv_dtype,
             l2_window_mib,
             gpu_layers,
-            vram_request(vram_limit_mib, vram_reserve_mib),
+            vram_request(vram_limit_mib, vram_reserve_mib, full_context),
             draft_model.as_deref(),
             draft_tokens,
             prompt_store,
@@ -653,8 +657,12 @@ fn parse_vram_reserve(value: Option<&String>) -> std::result::Result<usize, Stri
         .ok_or_else(|| format!("invalid --vram-reserve-mib value '{value}', expected {LEAST_MIB} or more"))
 }
 
-fn vram_request(limit_mib: Option<usize>, reserve_mib: usize) -> VramRequest {
-    VramRequest { limit_bytes: limit_mib.map(|mib| mib * BYTES_PER_MIB), reserve_bytes: reserve_mib * BYTES_PER_MIB }
+fn vram_request(limit_mib: Option<usize>, reserve_mib: usize, full_context: bool) -> VramRequest {
+    VramRequest {
+        limit_bytes: limit_mib.map(|mib| mib * BYTES_PER_MIB),
+        reserve_bytes: reserve_mib * BYTES_PER_MIB,
+        full_context,
+    }
 }
 
 fn parse_prompt_store(dir: Option<&String>, mib: usize) -> std::result::Result<StoreOptions, String> {
@@ -698,6 +706,7 @@ fn parse_run_args(args: &[String]) -> std::result::Result<CliCommand, String> {
     let mut gpu_layers: Option<usize> = None;
     let mut vram_limit_mib: Option<usize> = None;
     let mut vram_reserve_mib = DEFAULT_WDDM_RESERVE_BYTES / BYTES_PER_MIB;
+    let mut full_context = false;
     let mut draft_model: Option<String> = None;
     let mut temp: f32 = 0.0;
     let mut top_k: usize = 40;
@@ -843,6 +852,10 @@ fn parse_run_args(args: &[String]) -> std::result::Result<CliCommand, String> {
                     .map_err(|_| format!("invalid --seed value '{value}'"))?;
                 i += 2;
             }
+            "--full-context" => {
+                full_context = true;
+                i += 1;
+            }
             "--no-draft" => {
                 draft_tokens = 0;
                 i += 1;
@@ -879,6 +892,7 @@ fn parse_run_args(args: &[String]) -> std::result::Result<CliCommand, String> {
         gpu_layers,
         vram_limit_mib,
         vram_reserve_mib,
+        full_context,
         draft_model: draft_model_for(draft_model, draft_tokens)?,
         temp,
         top_k,
@@ -903,6 +917,7 @@ fn parse_serve_args(args: &[String]) -> std::result::Result<CliCommand, String> 
     let mut gpu_layers: Option<usize> = None;
     let mut vram_limit_mib: Option<usize> = None;
     let mut vram_reserve_mib = DEFAULT_WDDM_RESERVE_BYTES / BYTES_PER_MIB;
+    let mut full_context = false;
     let mut draft_model: Option<String> = None;
     let mut draft_tokens = DEFAULT_MAX_DRAFT_TOKENS;
     let mut prompt_dir: Option<Option<&String>> = None;
@@ -1028,6 +1043,10 @@ fn parse_serve_args(args: &[String]) -> std::result::Result<CliCommand, String> 
                 api_key = Some(ApiKey::new(value)?);
                 i += 2;
             }
+            "--full-context" => {
+                full_context = true;
+                i += 1;
+            }
             "--no-draft" => {
                 draft_tokens = 0;
                 i += 1;
@@ -1059,6 +1078,7 @@ fn parse_serve_args(args: &[String]) -> std::result::Result<CliCommand, String> 
         gpu_layers,
         vram_limit_mib,
         vram_reserve_mib,
+        full_context,
         draft_model: draft_model_for(draft_model, draft_tokens)?,
         draft_tokens,
         prompt_store: prompt_dir.map(|dir| parse_prompt_store(dir, prompt_mib)).transpose()?,
@@ -1242,6 +1262,9 @@ fn build_engine(
              --kv-dtype fp16 keeps 16 bits, but may need a smaller --ctx."
         );
     }
+    if let Some(short) = model.short_context {
+        eprintln!("[tandem] {short}.");
+    }
     let drafter = file.map(|file| DraftModel::load(ctx, &file, &model)).transpose()?;
     InferenceEngine::with_drafter(ctx.clone(), model, drafter, l2_window_mib)
 }
@@ -1316,6 +1339,9 @@ fn run_inference(
         &ctx, model_path, ctx_override, kv_dtype, l2_window_mib, gpu_layers, vram, draft_model,
     )?;
     let result = engine.generate_with(options, draft)?;
+    if let (StopReason::ContextFull, Some(short)) = (result.stop_reason, engine.short_context()) {
+        eprintln!("[tandem] the answer ended because the context is full. {short}.");
+    }
     Ok((
         result,
         engine.gpu_layer_count(),
@@ -1335,10 +1361,12 @@ Usage:\n\
   tandem bench-hw [--runs <N>] [--json] [--device <ordinal>] [--skip-nvme]\n\
   tandem bench-graph [--iters <N>] [--json] [--device <ordinal>]\n\
   tandem inspect <model.gguf>\n\
-  tandem run --model <gguf> --prompt <text> [--max-tokens N] [--ctx N] [--kv-dtype auto|fp16|q8_0] [--l2-window-mib N] [--gpu-layers N] [--vram-limit-mib N] [--vram-reserve-mib 512] [--draft-model <gguf>] [--temp F] [--top-k N] [--top-p F] [--repeat-penalty F] [--seed N] [--no-draft] [--device <ordinal>] [--json]\n\
-  tandem serve --model <gguf> [--host 127.0.0.1] [--port 8080] [--max-batch 8] [--deadline-ms 600000] [--ctx 2048] [--kv-dtype auto|fp16|q8_0] [--l2-window-mib N] [--gpu-layers N] [--vram-limit-mib N] [--vram-reserve-mib 512] [--draft-model <gguf>] [--no-draft] [--prefix-cache-dir <dir>] [--prefix-cache-mib 4096] [--api-key KEY] [--device <ordinal>]\n\
+  tandem run --model <gguf> --prompt <text> [--max-tokens N] [--ctx N] [--kv-dtype auto|fp16|q8_0] [--l2-window-mib N] [--gpu-layers N] [--vram-limit-mib N] [--vram-reserve-mib 512] [--full-context] [--draft-model <gguf>] [--temp F] [--top-k N] [--top-p F] [--repeat-penalty F] [--seed N] [--no-draft] [--device <ordinal>] [--json]\n\
+  tandem serve --model <gguf> [--host 127.0.0.1] [--port 8080] [--max-batch 8] [--deadline-ms 600000] [--ctx 2048] [--kv-dtype auto|fp16|q8_0] [--l2-window-mib N] [--gpu-layers N] [--vram-limit-mib N] [--vram-reserve-mib 512] [--full-context] [--draft-model <gguf>] [--no-draft] [--prefix-cache-dir <dir>] [--prefix-cache-mib 4096] [--api-key KEY] [--device <ordinal>]\n\
   tandem --help\n\
 \n\
+A context that does not fit beside the whole model on the GPU is shortened to what fits, down to half of --ctx.\n\
+--full-context keeps all of --ctx and runs layers on the CPU instead. --gpu-layers does the same.\n\
 TANDEM_API_KEY sets the server key when --api-key is not given."
 }
 
@@ -1638,6 +1666,7 @@ mod tests {
                 gpu_layers: None,
                 vram_limit_mib: None,
                 vram_reserve_mib: 512,
+                full_context: false,
                 draft_model: None,
                 draft_tokens: DEFAULT_MAX_DRAFT_TOKENS,
                 prompt_store: None,
@@ -1676,6 +1705,7 @@ mod tests {
                 gpu_layers: None,
                 vram_limit_mib: None,
                 vram_reserve_mib: 512,
+                full_context: false,
                 draft_model: None,
                 draft_tokens: 0,
                 prompt_store: None,
@@ -1784,6 +1814,21 @@ mod tests {
         for bad in ["0", "-1", "lots", "99999999999999999"] {
             assert!(limit(&["serve", "--model", "m.gguf", "--vram-limit-mib", bad]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn run_and_serve_take_the_full_context_option() {
+        let serve: &[&str] = &["serve", "--model", "m.gguf"];
+        let run: &[&str] = &["run", "--model", "m.gguf", "--prompt", "hi"];
+        for command in [serve, run] {
+            let is_full = |extra: &[&str]| match parse_args(&s(&[command, extra].concat())) {
+                Ok(CliCommand::Run { full_context, .. } | CliCommand::Serve { full_context, .. }) => full_context,
+                other => panic!("{other:?}"),
+            };
+            assert!(!is_full(&[]));
+            assert!(is_full(&["--full-context", "--ctx", "4096"]));
+        }
+        assert!(usage_text().matches("[--full-context]").count() == 2);
     }
 
     #[test]

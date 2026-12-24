@@ -285,7 +285,9 @@ fn slow_requests_are_cut_off_and_a_full_server_refuses_newcomers() {
 
 #[test]
 fn a_refused_client_that_already_sent_its_request_reads_why() {
-    let config = ServerConfig { max_connections: 1, header_timeout: Duration::from_secs(20), ..ServerConfig::default() };
+    let held_for = Duration::from_secs(20);
+    let config =
+        ServerConfig { max_connections: 1, header_timeout: held_for, idle_timeout: held_for, ..ServerConfig::default() };
     let server = server("hi", "stop", config);
     let held = TcpStream::connect(server.local_addr()).expect("connect");
     let request = format!(
@@ -323,4 +325,158 @@ fn a_rebound_host_name_is_refused() {
     let server = server("hi", "stop", ServerConfig::default());
     let refused = send(&server, "GET /v1/models HTTP/1.1\r\nHost: evil.example\r\n\r\n");
     assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+}
+
+#[test]
+fn a_header_that_decides_something_may_come_only_once() {
+    let server = server("hi", "stop", ServerConfig::default());
+    for twice in [
+        "Host: evil.example\r\nHost: localhost\r\n",
+        "Host: localhost\r\nOrigin: https://evil.example\r\nOrigin: http://localhost\r\n",
+        "Authorization: Bearer a\r\nAuthorization: Bearer b\r\n",
+        "Content-Length: 0\r\nContent-Length: 5\r\n",
+    ] {
+        let refused = send(&server, &format!("GET /v1/models HTTP/1.1\r\n{twice}\r\n"));
+        assert!(refused.starts_with("HTTP/1.1 400"), "{twice:?}: {refused}");
+    }
+}
+
+#[test]
+fn a_loopback_server_answers_only_requests_addressed_to_loopback() {
+    let server = server("hi", "stop", ServerConfig::default());
+    let ask = |headers: &str| send(&server, &format!("GET /v1/models HTTP/1.1\r\n{headers}\r\n"));
+    for hostile in [
+        "Host: rebound.example\r\n",
+        "Host: 192.168.1.5:8080\r\n",
+        "Host: 127.0.0.1.rebound.example\r\n",
+        "Host: [::1].rebound.example\r\n",
+        "Host: 127.0.0.1:8080@rebound.example\r\n",
+        "Host: localhost\r\nOrigin: https://evil.example\r\n",
+        "Host: localhost\r\nOrigin: null\r\n",
+        "Host: localhost\r\nOrigin: http://localhost:80@evil.example\r\n",
+        "Host: localhost\r\nOrigin: http://[::1].evil.example\r\n",
+        "Host: localhost:99999\r\n",
+        "Host: localhost:0\r\n",
+        "Host: localhost:\r\n",
+        "Host: localhost:+80\r\n",
+        "Host: [localhost]\r\n",
+        "Host: [127.0.0.1]\r\n",
+        "Host: localhost\r\nOrigin: x://localhost:99999999\r\n",
+    ] {
+        let refused = ask(hostile);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{hostile:?}: {refused}");
+    }
+    for local in [
+        "",
+        "Host: LOCALHOST:8080\r\n",
+        "Host: 127.8.9.1\r\n",
+        "Host: [::1]:8080\r\n",
+        "Host: localhost:8080\r\nOrigin: http://127.0.0.1:3000\r\n",
+        "Host: localhost:8080\r\nOrigin: http://[::1]:8080\r\n",
+    ] {
+        let answer = ask(local);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{local:?}: {answer}");
+    }
+}
+
+#[test]
+fn a_body_that_stops_arriving_is_given_up_on_before_the_read_deadline() {
+    let config = ServerConfig { idle_timeout: Duration::from_millis(300), ..ServerConfig::default() };
+    let server = server("hi", "stop", config);
+    let started = Instant::now();
+    let stalled = send(&server, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n{");
+    assert!(stalled.starts_with("HTTP/1.1 408"), "{stalled}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
+#[test]
+fn headers_sent_one_byte_at_a_time_run_out_of_time() {
+    let config = ServerConfig { header_timeout: Duration::from_millis(400), ..ServerConfig::default() };
+    let server = server("hi", "stop", config);
+    let mut stream = TcpStream::connect(server.local_addr()).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let mut sender = stream.try_clone().expect("clone");
+    let started = Instant::now();
+    let drip = std::thread::spawn(move || {
+        for byte in "GET /health HTTP/1.1\r\nX-Slow: ".bytes().chain([b'a'; 90]) {
+            if sender.write_all(&[byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+    let mut answer = [0u8; 12];
+    stream.read_exact(&mut answer).expect("read");
+    assert_eq!(&answer, b"HTTP/1.1 408");
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    drip.join().expect("drip");
+}
+
+#[test]
+fn a_slow_but_steady_upload_outlives_the_header_deadline_and_the_idle_limit() {
+    let config = ServerConfig {
+        header_timeout: Duration::from_millis(400),
+        idle_timeout: Duration::from_millis(400),
+        ..ServerConfig::default()
+    };
+    let server = server("hi", "stop", config);
+    let body = r#"{"messages":[{"role":"user","content":"a slow but steady client"}]}"#;
+    let mut stream = TcpStream::connect(server.local_addr()).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let head = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", body.len());
+    stream.write_all(head.as_bytes()).expect("head");
+    for piece in body.as_bytes().chunks(8) {
+        std::thread::sleep(Duration::from_millis(80));
+        stream.write_all(piece).expect("body");
+    }
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("read");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+#[test]
+fn a_client_that_waits_for_100_continue_is_told_to_send_the_body() {
+    let server = server("hi", "stop", ServerConfig::default());
+    let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut stream = TcpStream::connect(server.local_addr()).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-Continue\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).expect("head");
+    let mut interim = [0u8; 25];
+    stream.read_exact(&mut interim).expect("interim answer before the body");
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(body.as_bytes()).expect("body");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("read");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+#[test]
+fn a_refused_client_that_waits_for_100_continue_gets_only_the_final_status() {
+    let keyed = ServerConfig { api_key: ApiKey::new("test-key").ok(), ..ServerConfig::default() };
+    let open = server("hi", "stop", ServerConfig::default());
+    let keyed = server("hi", "stop", keyed);
+    for (server, headers, status) in [
+        (&open, "Host: localhost\r\nContent-Length: 3000000\r\n", "HTTP/1.1 413"),
+        (&open, "Host: evil.example\r\nContent-Length: 9\r\n", "HTTP/1.1 403"),
+        (&keyed, "Host: localhost\r\nContent-Length: 9\r\n", "HTTP/1.1 401"),
+    ] {
+        let request = format!("POST /v1/chat/completions HTTP/1.1\r\nExpect: 100-continue\r\n{headers}\r\n");
+        let refused = send(server, &request);
+        assert!(refused.starts_with(status), "{status}: {refused}");
+    }
+}
+
+#[test]
+fn an_old_protocol_client_is_never_sent_100_continue() {
+    let config = ServerConfig { idle_timeout: Duration::from_millis(300), ..ServerConfig::default() };
+    let server = server("hi", "stop", config);
+    let answer = send(
+        &server,
+        "POST /v1/chat/completions HTTP/1.0\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n",
+    );
+    assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
 }

@@ -7,7 +7,9 @@ BEST = ("llama.cpp, best setting tried", "other", 0)
 
 
 def number(value, unit=""):
-    return f"{value:,.0f}{unit}"
+    if 99.5 <= value < 100:
+        return f"{value:.1f}{unit}"
+    return f"{int(value + 0.5):,}{unit}"
 
 
 def paired_rows(c, x, y, width, title, rows, top, label_width=88, unit=""):
@@ -39,7 +41,7 @@ def one_user(theme, data):
     c.legend(20, 28, [OURS, BEST])
     c.text(WIDTH - 20, 28, "tokens per second, higher is better", 14, "soft", anchor="end")
     for index, panel in enumerate(data["one_user"]):
-        paired_rows(c, 20 + index * 440, 66, 400, panel["title"], panel["rows"], 480)
+        paired_rows(c, 20 + index * 440, 66, 400, panel["title"], panel["rows"], 512)
     return c.svg()
 
 
@@ -48,7 +50,7 @@ def many_users(theme, data):
     c.legend(20, 28, [OURS, BEST])
     c.text(WIDTH - 20, 28, "Qwen2.5-3B, higher is better", 14, "soft", anchor="end")
     paired_columns(c, 20, 306, 400, 190, "Requests answered within the time limits", data["in_time"], 100, "%")
-    paired_columns(c, 460, 306, 400, 190, "Tokens per second, all users together", data["users"], 1810)
+    paired_columns(c, 460, 306, 400, 190, "Tokens per second, all users together", data["users"], 1830)
     return c.svg()
 
 
@@ -80,13 +82,45 @@ def after_idle(theme, data):
     return c.svg()
 
 
+def since_first(theme, data):
+    c = Canvas(theme, WIDTH, 626, "What version 0.2.0 changed", "Results of version 0.1.0, version 0.2.0 and llama.cpp when users share a long text, when Qwen3-8B is started with 32,768 tokens, and when two users have a drafter. Version 0.2.0 is ahead in all of them.")
+    series = (("before", 400), ("tandem", 600), ("other", 400))
+    c.legend(20, 28, [("TANDEM 0.1.0", "before", 130), ("TANDEM 0.2.0", "tandem", 130), ("llama.cpp", "other", 0)])
+    for index, panel in enumerate(data["since_first"]):
+        x = 20 + index * 440
+        c.text(x, 68, panel["title"], 15, "ink", 600)
+        c.text(x, 88, panel["note"], 13, "soft")
+        scale = (400 - 92 - 72) / panel["top"]
+        for group, (name, detail, *values) in enumerate(panel["rows"]):
+            top = 108 + group * 122
+            c.text(x, top + 40, name, 14, "ink", 600)
+            c.text(x, top + 59, detail, 13, "soft")
+            for bar, ((fill, weight), value) in enumerate(zip(series, values)):
+                y = top + bar * 30
+                c.bar(x + 92, y, value * scale, 26, fill)
+                c.text(x + 92 + value * scale + 8, y + 18, number(value, panel["unit"]), 13.5, "ink" if weight == 600 else "soft", weight)
+    pair = data["two_users"]
+    base, height, step = 590, 150, 840 / len(pair["rows"])
+    c.text(20, 376, pair["title"], 15, "ink", 600)
+    c.text(20, 396, pair["note"], 13, "soft")
+    c.line(20, base, 860, base, "line", 1)
+    for index, (name, *values) in enumerate(pair["rows"]):
+        middle = 20 + step * (index + 0.5)
+        c.text(middle, base + 22, name, 14, "soft", anchor="middle")
+        for slot, ((fill, weight), value) in enumerate(zip(series, values)):
+            left = middle - 61 + slot * 41
+            c.column(left, base, value * height / pair["top"], 39, fill)
+            c.text(left + 19.5, base - value * height / pair["top"] - 8, number(value), 13, "ink" if weight == 600 else "soft", weight, "middle")
+    return c.svg()
+
+
 def long_context(theme, data):
-    c = Canvas(theme, WIDTH, 350, "Long contexts with Qwen3-8B", "With a context of 16,384 or 24,576 tokens TANDEM is 8 to 14 percent faster. With 32,768 tokens llama.cpp is about twice as fast, because it keeps all layers on the GPU.")
+    c = Canvas(theme, WIDTH, 350, "Long contexts with Qwen3-8B", "Started with 24,576 or 32,768 tokens, TANDEM is faster, and in the second case it shortens the context to about 25,000. When it has to keep all 32,768 tokens, llama.cpp is about twice as fast, because it keeps all layers on the GPU.")
     c.legend(20, 28, [OURS, ("llama.cpp, all layers on the GPU", "other", 0)])
     c.text(WIDTH - 20, 28, "Qwen3-8B, tokens per second, higher is better", 14, "soft", anchor="end")
     for index, panel in enumerate(data["long_context"]):
         paired_columns(c, 20 + index * 440, 290, 400, 170, panel["title"], panel["rows"], panel["top"], even=True)
-    c.text(20, 336, "Context size below each pair. No drafting, and an 8-bit KV cache.", 13, "soft")
+    c.text(20, 336, "No drafting, and an 8-bit KV cache. In the middle pair TANDEM holds about 25,000 tokens and llama.cpp all 32,768.", 13, "soft")
     return c.svg()
 
 

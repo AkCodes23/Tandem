@@ -1,11 +1,15 @@
 //! Turns an OpenAI-style request into prompt tokens.
 
 use crate::server::chat::{render_chat, writes_every_chat};
-use crate::server::http::{ChatMessage, CompletionRequest};
+use crate::server::http::{ChatMessage, CompletionRequest, RejectInfo};
+use crate::server::request::THINKING_TOKENS;
 use crate::tokenizer::Tokenizer;
 
 const IM_START: &str = "<|im_start|>";
 const IM_END: &str = "<|im_end|>";
+const MAX_PROMPT_BYTES_PER_TOKEN: usize = 64;
+const LEAST_ANSWER_TOKENS: usize = 256;
+const LEAST_ANSWER_SHARE: usize = 4;
 
 /// Prompt tokens for `request`.
 ///
@@ -35,6 +39,56 @@ pub fn build_prompt_tokens(
         tokens.insert(0, bos);
     }
     Ok(tokens)
+}
+
+pub fn count_prompt(
+    tokenizer: &Tokenizer,
+    request: &CompletionRequest,
+    add_bos: bool,
+    max_context: usize,
+) -> Result<usize, RejectInfo> {
+    check_bytes(request, max_context)?;
+    let tokens = build_prompt_tokens(tokenizer, request, add_bos).map_err(|reason| RejectInfo::Invalid { reason })?;
+    Ok(tokens.len())
+}
+
+fn too_long(size: usize, unit: &str, most: usize) -> RejectInfo {
+    RejectInfo::TooLong { reason: format!("prompt is too long: {size} {unit} > {most} maximum") }
+}
+
+fn check_bytes(request: &CompletionRequest, max_context: usize) -> Result<(), RejectInfo> {
+    let max_bytes = max_context.saturating_mul(MAX_PROMPT_BYTES_PER_TOKEN);
+    match request.prompt_bytes() > max_bytes {
+        true => Err(too_long(request.prompt_bytes(), "bytes", max_bytes)),
+        false => Ok(()),
+    }
+}
+
+pub fn fit_prompt(
+    tokenizer: &Tokenizer,
+    request: &mut CompletionRequest,
+    add_bos: bool,
+    max_context: usize,
+) -> Result<Vec<u32>, RejectInfo> {
+    check_bytes(request, max_context)?;
+    let least_answer = LEAST_ANSWER_TOKENS.min(max_context / LEAST_ANSWER_SHARE);
+    let may_think = request.chat.thinking.is_none() && request.thinks_first(tokenizer);
+    loop {
+        if may_think && request.max_tokens < THINKING_TOKENS {
+            request.chat.thinking = Some(false);
+        }
+        let tokens =
+            build_prompt_tokens(tokenizer, request, add_bos).map_err(|reason| RejectInfo::Invalid { reason })?;
+        let longest = max_context.saturating_sub(request.max_tokens.min(least_answer));
+        if tokens.len() > longest {
+            return Err(too_long(tokens.len(), "tokens", longest));
+        }
+        request.max_tokens = request.max_tokens.min(max_context - tokens.len());
+        let is_settled = !may_think || request.chat.thinking.is_some() || request.max_tokens >= THINKING_TOKENS;
+        if is_settled {
+            return Ok(tokens);
+        }
+    }
 }
 
 pub fn next_prompt_start(

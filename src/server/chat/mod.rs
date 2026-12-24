@@ -44,8 +44,8 @@ pub struct ChatOptions {
     pub grammar: Option<Arc<Grammar>>,
     pub thinking: Option<bool>,
     pub uses_model_template: bool,
-    pub has_default_length: bool,
     pub relaxed: Vec<String>,
+    pub stop: Vec<String>,
 }
 
 impl ChatOptions {

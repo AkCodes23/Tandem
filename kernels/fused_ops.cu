@@ -189,6 +189,40 @@ struct HeadReader {
     }
 };
 
+TANDEM_DEVICE_INLINE void fused_hadamard_rows(float* buf, unsigned int n) {
+    const unsigned int group = n & (0u - n);
+    const unsigned int pairs = n >> 1u;
+    const unsigned int half = group >> 1u;
+    for (unsigned int len = 1u; len < group; len <<= 1u) {
+        __syncthreads();
+        for (unsigned int t = threadIdx.x; t < pairs; t += blockDim.x) {
+            const unsigned int within = t % half;
+            const unsigned int i = (t / half) * group + ((within & ~(len - 1u)) << 1u) + (within & (len - 1u));
+            const float a = buf[i];
+            const float b = buf[i + len];
+            buf[i] = a + b;
+            buf[i + len] = a - b;
+        }
+    }
+    __syncthreads();
+}
+
+TANDEM_DEVICE_INLINE void fused_spread_head(
+    bool is_q, unsigned long long out, unsigned int head_dim, float* spread,
+    unsigned short* q_out, void* k_out
+) {
+    fused_hadamard_rows(spread, head_dim);
+    const float norm = rsqrtf(static_cast<float>(head_dim & (0u - head_dim)));
+    for (unsigned int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        const float value = spread[i] * norm;
+        if (is_q) {
+            q_out[out + i] = fused_f32_to_f16(value);
+        } else {
+            static_cast<float*>(k_out)[out + i] = value;
+        }
+    }
+}
+
 template <bool CACHED>
 TANDEM_DEVICE_INLINE void fused_heads(
     const float* heads, const float* bias, const float* q_norm, const float* k_norm, unsigned short* q_out,
@@ -227,6 +261,7 @@ TANDEM_DEVICE_INLINE void fused_heads(
         }
     }
 
+    extern __shared__ float turned_head[];
     const unsigned int half_dim = head_dim >> 1u;
     const float inv_head_dim = 1.0f / static_cast<float>(head_dim);
     for (unsigned int i = threadIdx.x; i < half_dim; i += blockDim.x) {
@@ -241,16 +276,23 @@ TANDEM_DEVICE_INLINE void fused_heads(
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const unsigned long long to = out + at[j];
-            if (is_q) {
-                q_out[to] = fused_f32_to_f16(turned[j]);
-            } else if (CACHED) {
-                static_cast<unsigned short*>(k_out)[to] = fused_f32_to_f16(turned[j]);
-                static_cast<unsigned short*>(v_out)[to] = fused_f32_to_f16(value.at(at[j]));
+            if constexpr (CACHED) {
+                if (is_q) {
+                    q_out[to] = fused_f32_to_f16(turned[j]);
+                } else {
+                    static_cast<unsigned short*>(k_out)[to] = fused_f32_to_f16(turned[j]);
+                    static_cast<unsigned short*>(v_out)[to] = fused_f32_to_f16(value.at(at[j]));
+                }
             } else {
-                static_cast<float*>(k_out)[to] = turned[j];
-                static_cast<float*>(v_out)[to] = value.at(at[j]);
+                turned_head[at[j]] = turned[j];
+                if (!is_q) {
+                    static_cast<float*>(v_out)[to] = value.at(at[j]);
+                }
             }
         }
+    }
+    if constexpr (!CACHED) {
+        fused_spread_head(is_q, out, head_dim, turned_head, q_out, k_out);
     }
 }
 

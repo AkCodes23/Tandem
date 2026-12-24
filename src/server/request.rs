@@ -7,8 +7,10 @@ use super::chat::{
 };
 
 const MAX_MODEL_NAME_BYTES: usize = 256;
-const DEFAULT_MAX_TOKENS: usize = 256;
-const DEFAULT_MAX_STRUCTURED_TOKENS: usize = 1024;
+const DEFAULT_MAX_TOKENS: usize = 1024;
+pub const THINKING_TOKENS: usize = 3072;
+const MAX_STOP_TEXTS: usize = 16;
+const MAX_STOP_BYTES: usize = 256;
 const MAX_EXACT_INT_F64: f64 = 9_007_199_254_740_992.0;
 
 type Parsed<T> = std::result::Result<T, String>;
@@ -39,13 +41,6 @@ impl CompletionRequest {
         let is_chat = self.prompt.is_none();
         self.chat.thinking.unwrap_or(is_chat) && can_think(tokenizer)
     }
-
-    pub fn output_limit(&self, prompt_tokens: usize, max_context: usize) -> usize {
-        match self.chat.has_default_length {
-            true => self.max_tokens.min(max_context.saturating_sub(prompt_tokens)).max(1),
-            false => self.max_tokens,
-        }
-    }
 }
 
 fn message_bytes(message: &ChatMessage) -> usize {
@@ -57,24 +52,29 @@ fn message_bytes(message: &ChatMessage) -> usize {
 pub fn parse_completion_request(input: &str, max_deadline_ms: u64) -> Parsed<CompletionRequest> {
     let body = parse_json(input)?;
     let obj = body.as_object().ok_or_else(|| "request body must be a JSON object".to_string())?;
+    completion_request(obj, max_deadline_ms)
+}
+
+pub fn completion_request(obj: &JsonObject, max_deadline_ms: u64) -> Parsed<CompletionRequest> {
     let model = obj.get("model").and_then(JsonValue::as_str).unwrap_or("default").to_string();
     if model.len() > MAX_MODEL_NAME_BYTES {
         return Err(format!("'model' must be at most {MAX_MODEL_NAME_BYTES} bytes"));
     }
+    if parse_count(obj, "n", 1)? != 1 {
+        return Err("'n' must be 1".to_string());
+    }
     let messages = parse_messages(obj)?;
     let prompt = parse_prompt(obj, &messages)?;
-    let mut chat = parse_chat_options(obj, &messages)?;
+    let chat = parse_chat_options(obj, &messages)?;
     if prompt.is_some() && chat.uses_model_template {
         return Err("'tools' need 'messages', not 'prompt'".to_string());
     }
-    let given_length = parse_max_tokens(obj)?;
-    chat.has_default_length = given_length.is_none() && !chat.is_plain();
-    let default_length = if chat.is_plain() { DEFAULT_MAX_TOKENS } else { DEFAULT_MAX_STRUCTURED_TOKENS };
+    let default_length = if chat.thinking == Some(true) { THINKING_TOKENS } else { DEFAULT_MAX_TOKENS };
     Ok(CompletionRequest {
         model,
         messages,
         prompt,
-        max_tokens: given_length.unwrap_or(default_length),
+        max_tokens: parse_max_tokens(obj)?.unwrap_or(default_length),
         temperature: parse_bounded_f32(obj, "temperature", 2.0, 0.0)?,
         top_p: parse_bounded_f32(obj, "top_p", 1.0, 1.0)?,
         top_k: parse_count(obj, "top_k", 0)?,
@@ -101,7 +101,21 @@ fn parse_chat_options(obj: &JsonObject, messages: &[ChatMessage]) -> Parsed<Chat
     if uses_model_template {
         check_roles(messages)?;
     }
-    Ok(ChatOptions { tools, grammar, thinking, uses_model_template, has_default_length: false, relaxed })
+    Ok(ChatOptions { tools, grammar, thinking, uses_model_template, relaxed, stop: parse_stop(obj)? })
+}
+
+fn parse_stop(obj: &JsonObject) -> Parsed<Vec<String>> {
+    let texts = match obj.get("stop") {
+        None | Some(JsonValue::Null) => return Ok(Vec::new()),
+        Some(JsonValue::Array(texts)) => texts.iter().map(|text| text.as_str().map(str::to_string)).collect(),
+        Some(text) => text.as_str().map(|text| vec![text.to_string()]),
+    };
+    let is_valid = |texts: &Vec<String>| {
+        texts.len() <= MAX_STOP_TEXTS && texts.iter().all(|text| (1..=MAX_STOP_BYTES).contains(&text.len()))
+    };
+    texts.filter(is_valid).ok_or_else(|| {
+        format!("'stop' must be a string or up to {MAX_STOP_TEXTS} strings of 1 to {MAX_STOP_BYTES} bytes")
+    })
 }
 
 fn check_roles(messages: &[ChatMessage]) -> Parsed<()> {
@@ -360,11 +374,27 @@ mod tests {
     }
 
     #[test]
-    fn a_structured_request_without_a_length_fills_the_room_left() {
-        let req = with(&format!(r#","tools":[{WEATHER}]"#)).unwrap();
-        assert_eq!(req.output_limit(100, 4096), DEFAULT_MAX_STRUCTURED_TOKENS);
-        assert_eq!(req.output_limit(2000, 2048), 48);
-        assert_eq!(with("").unwrap().output_limit(2000, 2048), DEFAULT_MAX_TOKENS);
+    fn stop_texts_are_read_and_several_answers_are_refused() {
+        let stop = |field: &str| with(&format!(r#","stop":{field}"#)).map(|request| request.chat.stop);
+        assert_eq!(stop(r#""END""#).unwrap(), ["END"]);
+        assert_eq!(stop(r#"["a","b"]"#).unwrap(), ["a", "b"]);
+        assert!(stop("null").unwrap().is_empty());
+        for bad in ["3", "\"\"", r#"[""]"#, "[1]"] {
+            assert!(stop(bad).unwrap_err().contains("'stop'"), "{bad}");
+        }
+        assert!(with(r#","n":1"#).is_ok());
+        assert!(with(r#","n":2"#).unwrap_err().contains("'n'"));
+    }
+
+    #[test]
+    fn a_request_without_a_length_gets_one_that_holds_an_answer() {
+        let length = |fields: &str| with(fields).unwrap().max_tokens;
+        let switch = |on: bool| format!(r#","chat_template_kwargs":{{"enable_thinking":{on}}}"#);
+        assert_eq!(length(""), DEFAULT_MAX_TOKENS);
+        assert_eq!(length(&format!(r#","tools":[{WEATHER}]"#)), DEFAULT_MAX_TOKENS);
+        assert_eq!(length(&switch(false)), DEFAULT_MAX_TOKENS);
+        assert_eq!(length(&switch(true)), THINKING_TOKENS);
+        assert_eq!(length(&format!(r#"{},"max_tokens":9"#, switch(true))), 9);
     }
 
     #[test]
