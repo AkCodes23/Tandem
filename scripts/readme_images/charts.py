@@ -82,38 +82,6 @@ def after_idle(theme, data):
     return c.svg()
 
 
-def since_first(theme, data):
-    c = Canvas(theme, WIDTH, 626, "What version 0.2.0 changed", "Results of version 0.1.0, version 0.2.0 and llama.cpp when users share a long text, when Qwen3-8B is started with 32,768 tokens, and when two users have a drafter. Version 0.2.0 is ahead in all of them.")
-    series = (("before", 400), ("tandem", 600), ("other", 400))
-    c.legend(20, 28, [("TANDEM 0.1.0", "before", 130), ("TANDEM 0.2.0", "tandem", 130), ("llama.cpp", "other", 0)])
-    for index, panel in enumerate(data["since_first"]):
-        x = 20 + index * 440
-        c.text(x, 68, panel["title"], 15, "ink", 600)
-        c.text(x, 88, panel["note"], 13, "soft")
-        scale = (400 - 92 - 72) / panel["top"]
-        for group, (name, detail, *values) in enumerate(panel["rows"]):
-            top = 108 + group * 122
-            c.text(x, top + 40, name, 14, "ink", 600)
-            c.text(x, top + 59, detail, 13, "soft")
-            for bar, ((fill, weight), value) in enumerate(zip(series, values)):
-                y = top + bar * 30
-                c.bar(x + 92, y, value * scale, 26, fill)
-                c.text(x + 92 + value * scale + 8, y + 18, number(value, panel["unit"]), 13.5, "ink" if weight == 600 else "soft", weight)
-    pair = data["two_users"]
-    base, height, step = 590, 150, 840 / len(pair["rows"])
-    c.text(20, 376, pair["title"], 15, "ink", 600)
-    c.text(20, 396, pair["note"], 13, "soft")
-    c.line(20, base, 860, base, "line", 1)
-    for index, (name, *values) in enumerate(pair["rows"]):
-        middle = 20 + step * (index + 0.5)
-        c.text(middle, base + 22, name, 14, "soft", anchor="middle")
-        for slot, ((fill, weight), value) in enumerate(zip(series, values)):
-            left = middle - 61 + slot * 41
-            c.column(left, base, value * height / pair["top"], 39, fill)
-            c.text(left + 19.5, base - value * height / pair["top"] - 8, number(value), 13, "ink" if weight == 600 else "soft", weight, "middle")
-    return c.svg()
-
-
 def long_context(theme, data):
     c = Canvas(theme, WIDTH, 350, "Long contexts with Qwen3-8B", "Started with 24,576 or 32,768 tokens, TANDEM is faster, and in the second case it shortens the context to about 25,000. When it has to keep all 32,768 tokens, llama.cpp is about twice as fast, because it keeps all layers on the GPU.")
     c.legend(20, 28, [OURS, ("llama.cpp, all layers on the GPU", "other", 0)])
@@ -153,12 +121,68 @@ def waiting(theme, data):
     return c.svg()
 
 
-def glance(theme, data):
-    c = Canvas(theme, WIDTH, 112, "Four results at a glance", "Four measured results, each with llama.cpp's below it.")
-    for index, (value, meaning, rival) in enumerate(data["headline"]):
-        x = index * 223
-        c.rect(x, 2, 211, 108, "card", 10)
-        c.text(x + 16, 42, value, 30, "tandem", 700)
-        c.text(x + 16, 68, meaning, 13.5, "ink")
-        c.text(x + 16, 92, rival, 13.5, "soft")
+def shown(value, unit=""):
+    if unit == "s":
+        return f"{value / 1000:.2f} s"
+    text = f"{value:.1f}" if 99.5 <= value < 100 else f"{int(value + 0.5):,}"
+    return f"{text}%" if unit == "%" else f"{text} {unit}".rstrip()
+
+
+def change(tests, name, index):
+    _, _, now, other = tests[name]["rows"][index]
+    if now is None or other is None:
+        raise ValueError(f"{name} has values that were not measured")
+    return 100 * ((now / other if tests[name]["better"] == "higher" else other / now) - 1)
+
+
+def verdict(percent):
+    if abs(percent) <= 2:
+        return "level"
+    return f"{abs(percent):.0f}% {'faster' if percent > 0 else 'slower'}"
+
+
+def overview(theme, data):
+    groups = data["overview"]
+    height = 46 + sum(42 + 28 * len(group["rows"]) for group in groups)
+    c = Canvas(theme, WIDTH, height, "How much faster TANDEM 0.2.0 is than llama.cpp", "A table of tests with the results of TANDEM 0.1.0, TANDEM 0.2.0 and llama.cpp. A blue bar shows how much faster version 0.2.0 is than llama.cpp, and an orange bar how much slower.")
+    before, now, other, zero = 382, 452, 536, 628
+    c.text(326, 28, "TANDEM", 14, "soft", anchor="end")
+    for x, label, ink, weight in ((before, "0.1.0", "soft", 400), (now, "0.2.0", "ink", 700), (other, "llama.cpp", "soft", 400)):
+        c.text(x, 28, label, 14, ink, weight, "end")
+    c.text(zero, 28, "0.2.0 against llama.cpp", 14, "ink", 700)
+    y = 42
+    for group in groups:
+        c.rect(10, y, WIDTH - 20, 28, "card", 6)
+        c.text(20, y + 19, group["title"], 14, "ink", 700)
+        c.text(WIDTH - 20, y + 19, group["unit"], 13, "soft", anchor="end")
+        top, y = y + 34, y + 34
+        for label, name, index in group["rows"]:
+            values = data["tests"][name]["rows"][index][1:]
+            percent = change(data["tests"], name, index)
+            c.text(20, y + 18, label, 14, "ink")
+            for x, value, ink, weight in ((before, values[0], "soft", 400), (now, values[1], "ink", 700), (other, values[2], "soft", 400)):
+                c.text(x, y + 18, "not run" if value is None else shown(value), 14, ink, weight, "end")
+            length = abs(percent) * 1.05
+            if percent > 2:
+                c.bar(zero, y + 6, length, 16, "tandem")
+            elif percent < -2:
+                c.rect(zero - length, y + 6, length, 16, "cpu", 4)
+            c.text(zero + max(percent, 0) * 1.05 + 9, y + 18, verdict(percent), 14, "ink", 600)
+            y += 28
+        c.line(zero, top, zero, y, "line", 1.5)
+        y += 8
     return c.svg()
+
+
+def glance(theme, data):
+    c = Canvas(theme, WIDTH, 124, "Four results of version 0.2.0", "Each card shows version 0.2.0 in large type, with version 0.1.0 and llama.cpp below it.")
+    for index, (value, meaning, before, other) in enumerate(data["headline"]):
+        x = index * 223
+        c.rect(x, 2, 211, 120, "card", 10)
+        c.text(x + 16, 42, value, 30, "tandem", 700)
+        c.text(x + 16, 66, meaning, 13.5, "ink")
+        c.text(x + 16, 88, f"TANDEM 0.1.0: {before}", 13, "soft")
+        c.text(x + 16, 107, f"llama.cpp: {other}", 13, "soft")
+    return c.svg()
+
+

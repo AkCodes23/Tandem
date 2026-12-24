@@ -1,33 +1,734 @@
 {
-  "one_user": [
-    {"title": "Qwen3-8B with a trained drafter", "rows": [["Chat", 138.4, 124.8], ["Reasoning", 348.2, 299.6], ["Code", 250.9, 209.6], ["Edit", 441.6, 358.5], ["Summary", 167.5, 158.3]]},
-    {"title": "Qwen2.5-3B, drafts copied from the chat", "rows": [["Chat", 170.1, 137.2], ["Reasoning", 247.6, 136.4], ["Code", 191.7, 137.2], ["Edit", 505.7, 223.1], ["Summary", 226.4, 135.6]]}
+ "one_user": [
+  {
+   "title": "Qwen3-8B with a trained drafter",
+   "rows": [
+    [
+     "Chat",
+     138.4,
+     124.8
+    ],
+    [
+     "Reasoning",
+     348.2,
+     299.6
+    ],
+    [
+     "Code",
+     250.9,
+     209.6
+    ],
+    [
+     "Edit",
+     441.6,
+     358.5
+    ],
+    [
+     "Summary",
+     167.5,
+     158.3
+    ]
+   ]
+  },
+  {
+   "title": "Qwen2.5-3B, drafts copied from the chat",
+   "rows": [
+    [
+     "Chat",
+     170.1,
+     137.2
+    ],
+    [
+     "Reasoning",
+     247.6,
+     136.4
+    ],
+    [
+     "Code",
+     191.7,
+     137.2
+    ],
+    [
+     "Edit",
+     505.7,
+     223.1
+    ],
+    [
+     "Summary",
+     226.4,
+     135.6
+    ]
+   ]
+  }
+ ],
+ "in_time": [
+  [
+   "12 a second",
+   99.6,
+   17.1
   ],
-  "in_time": [["12 a second", 99.6, 17.1], ["16 a second", 74.3, 11.8], ["20 a second", 27.2, 10.2]],
-  "users": [["1 user", 144, 137], ["4 users", 553, 449], ["16 users", 1819, 1236]],
-  "pause": [
-    {"title": "Qwen2.5-3B", "rows": [["TANDEM", 53.2], ["llama.cpp, small batches", 119.8], ["llama.cpp, default", 409.1]]},
-    {"title": "Qwen3-8B", "rows": [["TANDEM", 127.7], ["llama.cpp, small batches", 284.6], ["llama.cpp, default", 992.5]]}
+  [
+   "16 a second",
+   74.3,
+   11.8
   ],
-  "follow_up": [["After 1 second", 46, 228], ["After 5 seconds", 54, 403], ["After 15 seconds", 206, 348]],
-  "long_context": [
-    {"title": "One user", "top": 80, "rows": [["24,576", 65.7, 61.9], ["32,768", 65.6, 61.5], ["32,768 kept whole", 34.8, 61.5]]},
-    {"title": "Four users, all together", "top": 270, "rows": [["24,576", 248.4, 221.3], ["32,768", 250.1, 220.8], ["32,768 kept whole", 111.7, 220.8]]}
-  ],
-  "after_idle": [
-    {"title": "Qwen3-8B with a trained drafter", "top": 520, "rows": [["Chat", [107.5, 108.0], 109.2], ["Reasoning", [252.2, 259.4], 277.5], ["Code", [190.0, 193.6], 161.5], ["Edit", [484.3, 341.4], 350.3], ["Summary", [155.7, 152.8], 133.4]]},
-    {"title": "Qwen2.5-3B, drafts copied from the chat", "top": 790, "rows": [["Chat", [139.3, 151.2], 139.2], ["Reasoning", [157.9, 128.5], 137.0], ["Code", [148.4, 112.9], 132.2], ["Edit", [610.3, 740.2], 311.3], ["Summary", [201.9, 174.2], 133.9]]}
-  ],
-  "since_first": [
-    {"title": "Several users send the same long text", "note": "first token of the last user, lower is better", "unit": " ms", "top": 3156, "rows": [["8 users", "Qwen2.5-3B", 1467.5, 499.1, 603.6], ["4 users", "Qwen3-8B", 3155.2, 1164.6, 1380.7]]},
-    {"title": "Qwen3-8B started with 32,768 tokens", "note": "tokens per second, 0.2.0 holds about 25,000 of them", "unit": "", "top": 268, "rows": [["1 user", "", 35.7, 69.47, 62.3], ["4 users", "", 109.7, 268.1, 227.8]]}
-  ],
-  "two_users": {"title": "Two users with a drafter, Qwen3-8B", "note": "tokens per second of both together, higher is better", "top": 517, "rows": [["Chat", 169.8, 226.6, 139.0], ["Reasoning", 403.8, 516.8, 320.5], ["Code", 287.2, 407.2, 273.7], ["Edit", 311.7, 365.8, 218.0], ["Summary", 183.5, 207.7, 167.6]]},
-  "shared_reading": {"before": 3155, "after": 1165},
-  "headline": [
-    ["442 tok/s", "editing code, 8B, warm GPU", "llama.cpp 359"],
-    ["99.6%", "in time at 12 requests/s, 3B", "llama.cpp 17 to 46%"],
-    ["53 ms", "median longest pause, 3B", "llama.cpp 120 ms"],
-    ["1.1 s", "cold start to first token, 3B", "llama.cpp 1.9 s"]
+  [
+   "20 a second",
+   27.2,
+   10.2
   ]
+ ],
+ "users": [
+  [
+   "1 user",
+   144,
+   137
+  ],
+  [
+   "4 users",
+   553,
+   449
+  ],
+  [
+   "16 users",
+   1819,
+   1236
+  ]
+ ],
+ "pause": [
+  {
+   "title": "Qwen2.5-3B",
+   "rows": [
+    [
+     "TANDEM",
+     53.2
+    ],
+    [
+     "llama.cpp, small batches",
+     119.8
+    ],
+    [
+     "llama.cpp, default",
+     409.1
+    ]
+   ]
+  },
+  {
+   "title": "Qwen3-8B",
+   "rows": [
+    [
+     "TANDEM",
+     127.7
+    ],
+    [
+     "llama.cpp, small batches",
+     284.6
+    ],
+    [
+     "llama.cpp, default",
+     992.5
+    ]
+   ]
+  }
+ ],
+ "follow_up": [
+  [
+   "After 1 second",
+   46,
+   228
+  ],
+  [
+   "After 5 seconds",
+   54,
+   403
+  ],
+  [
+   "After 15 seconds",
+   206,
+   348
+  ]
+ ],
+ "long_context": [
+  {
+   "title": "One user",
+   "top": 80,
+   "rows": [
+    [
+     "24,576",
+     65.7,
+     61.9
+    ],
+    [
+     "32,768",
+     65.6,
+     61.5
+    ],
+    [
+     "32,768 kept whole",
+     34.8,
+     61.5
+    ]
+   ]
+  },
+  {
+   "title": "Four users, all together",
+   "top": 270,
+   "rows": [
+    [
+     "24,576",
+     248.4,
+     221.3
+    ],
+    [
+     "32,768",
+     250.1,
+     220.8
+    ],
+    [
+     "32,768 kept whole",
+     111.7,
+     220.8
+    ]
+   ]
+  }
+ ],
+ "after_idle": [
+  {
+   "title": "Qwen3-8B with a trained drafter",
+   "top": 520,
+   "rows": [
+    [
+     "Chat",
+     [
+      107.5,
+      108.0
+     ],
+     109.2
+    ],
+    [
+     "Reasoning",
+     [
+      252.2,
+      259.4
+     ],
+     277.5
+    ],
+    [
+     "Code",
+     [
+      190.0,
+      193.6
+     ],
+     161.5
+    ],
+    [
+     "Edit",
+     [
+      484.3,
+      341.4
+     ],
+     350.3
+    ],
+    [
+     "Summary",
+     [
+      155.7,
+      152.8
+     ],
+     133.4
+    ]
+   ]
+  },
+  {
+   "title": "Qwen2.5-3B, drafts copied from the chat",
+   "top": 790,
+   "rows": [
+    [
+     "Chat",
+     [
+      139.3,
+      151.2
+     ],
+     139.2
+    ],
+    [
+     "Reasoning",
+     [
+      157.9,
+      128.5
+     ],
+     137.0
+    ],
+    [
+     "Code",
+     [
+      148.4,
+      112.9
+     ],
+     132.2
+    ],
+    [
+     "Edit",
+     [
+      610.3,
+      740.2
+     ],
+     311.3
+    ],
+    [
+     "Summary",
+     [
+      201.9,
+      174.2
+     ],
+     133.9
+    ]
+   ]
+  }
+ ],
+ "shared_reading": {
+  "before": 3155,
+  "after": 1165
+ },
+ "headline": [
+  [
+   "311 tok/s",
+   "Code, 8B, 1 user",
+   "312",
+   "245"
+  ],
+  [
+   "407 tok/s",
+   "Code, 8B, 2 users",
+   "287",
+   "274"
+  ],
+  [
+   "69 tok/s",
+   "8B asked for 32,768 tokens",
+   "36",
+   "62"
+  ],
+  [
+   "1.2 s",
+   "4 users share a text, 8B",
+   "3.2 s",
+   "1.4 s"
+  ]
+ ],
+ "tests": {
+  "one_text_8b": {
+   "title": "Qwen3-8B with a drafter, one text per task",
+   "better": "higher",
+   "rows": [
+    [
+     "Chat",
+     142.7,
+     140.4,
+     113.3
+    ],
+    [
+     "Reasoning",
+     360.1,
+     359.0,
+     268.2
+    ],
+    [
+     "Code",
+     312.3,
+     311.4,
+     244.9
+    ],
+    [
+     "Edit",
+     392.9,
+     400.2,
+     466.1
+    ],
+    [
+     "Summary",
+     163.1,
+     162.7,
+     143.6
+    ]
+   ]
+  },
+  "two_users_8b": {
+   "title": "Two users, Qwen3-8B with a drafter",
+   "better": "higher",
+   "rows": [
+    [
+     "Chat",
+     169.8,
+     226.6,
+     139.0
+    ],
+    [
+     "Reasoning",
+     403.8,
+     516.8,
+     320.5
+    ],
+    [
+     "Code",
+     287.2,
+     407.2,
+     273.7
+    ],
+    [
+     "Edit",
+     311.7,
+     365.8,
+     218.0
+    ],
+    [
+     "Summary",
+     183.5,
+     207.7,
+     167.6
+    ]
+   ]
+  },
+  "four_users_8b": {
+   "title": "Four users, Qwen3-8B with a drafter",
+   "better": "higher",
+   "rows": [
+    [
+     "Chat",
+     229.5,
+     244.6,
+     183.7
+    ],
+    [
+     "Reasoning",
+     484.4,
+     511.2,
+     497.1
+    ],
+    [
+     "Code",
+     362.5,
+     387.6,
+     386.4
+    ],
+    [
+     "Edit",
+     354.8,
+     393.2,
+     288.8
+    ],
+    [
+     "Summary",
+     196.9,
+     212.1,
+     198.7
+    ]
+   ]
+  },
+  "plain_3b": {
+   "title": "Qwen2.5-3B, default settings",
+   "better": "higher",
+   "rows": [
+    [
+     "1 user",
+     160.2,
+     164.5,
+     145.3
+    ],
+    [
+     "4 users",
+     598.1,
+     597.8,
+     492.3
+    ],
+    [
+     "8 users",
+     1153.9,
+     1147.9,
+     905.8
+    ]
+   ]
+  },
+  "plain_8b": {
+   "title": "Qwen3-8B without a drafter",
+   "better": "higher",
+   "rows": [
+    [
+     "1 user",
+     69.1,
+     69.9,
+     63.7
+    ],
+    [
+     "4 users",
+     270.7,
+     275.0,
+     243.2
+    ]
+   ]
+  },
+  "split_3b": {
+   "title": "Qwen2.5-3B with 20 of 36 layers on the GPU",
+   "better": "higher",
+   "rows": [
+    [
+     "1 user",
+     48.7,
+     48.5,
+     44.7
+    ],
+    [
+     "8 users",
+     260.3,
+     290.0,
+     223.0
+    ]
+   ]
+  },
+  "shared_text": {
+   "title": "Last first token, users share a long text",
+   "unit": "ms",
+   "better": "lower",
+   "rows": [
+    [
+     "8 users, 3B",
+     1467.5,
+     499.1,
+     603.6
+    ],
+    [
+     "4 users, 8B",
+     3155.2,
+     1164.6,
+     1380.7
+    ]
+   ]
+  },
+  "started_32k": {
+   "title": "Qwen3-8B started with 32,768 tokens",
+   "better": "higher",
+   "rows": [
+    [
+     "1 user",
+     35.7,
+     69.47,
+     62.3
+    ],
+    [
+     "4 users",
+     109.7,
+     268.1,
+     227.8
+    ]
+   ]
+  },
+  "new_prompt": {
+   "title": "First token of a new prompt of 6,000 characters",
+   "unit": "ms",
+   "better": "lower",
+   "rows": [
+    [
+     "Qwen2.5-3B",
+     301,
+     303,
+     379
+    ],
+    [
+     "Qwen3-8B",
+     740,
+     739,
+     897
+    ]
+   ]
+  },
+  "whole_32k": {
+   "title": "Qwen3-8B that holds all 32,768 tokens",
+   "better": "higher",
+   "rows": [
+    [
+     "1 user",
+     null,
+     34.8,
+     61.5
+    ],
+    [
+     "4 users",
+     null,
+     111.7,
+     220.8
+    ]
+   ]
+  }
+ },
+ "overview": [
+  {
+   "title": "One user",
+   "unit": "tokens per second, more is better",
+   "rows": [
+    [
+     "Chat, 8B with a drafter",
+     "one_text_8b",
+     0
+    ],
+    [
+     "Reasoning, 8B with a drafter",
+     "one_text_8b",
+     1
+    ],
+    [
+     "Code, 8B with a drafter",
+     "one_text_8b",
+     2
+    ],
+    [
+     "Edit, 8B with a drafter",
+     "one_text_8b",
+     3
+    ],
+    [
+     "Summary, 8B with a drafter",
+     "one_text_8b",
+     4
+    ],
+    [
+     "8B without a drafter",
+     "plain_8b",
+     0
+    ],
+    [
+     "3B with default settings",
+     "plain_3b",
+     0
+    ],
+    [
+     "3B split between GPU and CPU",
+     "split_3b",
+     0
+    ]
+   ]
+  },
+  {
+   "title": "Several users, all together",
+   "unit": "tokens per second, more is better",
+   "rows": [
+    [
+     "2 users, chat, 8B with a drafter",
+     "two_users_8b",
+     0
+    ],
+    [
+     "2 users, reasoning, 8B with a drafter",
+     "two_users_8b",
+     1
+    ],
+    [
+     "2 users, code, 8B with a drafter",
+     "two_users_8b",
+     2
+    ],
+    [
+     "2 users, edit, 8B with a drafter",
+     "two_users_8b",
+     3
+    ],
+    [
+     "2 users, summary, 8B with a drafter",
+     "two_users_8b",
+     4
+    ],
+    [
+     "4 users, chat, 8B with a drafter",
+     "four_users_8b",
+     0
+    ],
+    [
+     "4 users, reasoning, 8B with a drafter",
+     "four_users_8b",
+     1
+    ],
+    [
+     "4 users, code, 8B with a drafter",
+     "four_users_8b",
+     2
+    ],
+    [
+     "4 users, edit, 8B with a drafter",
+     "four_users_8b",
+     3
+    ],
+    [
+     "4 users, summary, 8B with a drafter",
+     "four_users_8b",
+     4
+    ],
+    [
+     "4 users, 8B without a drafter",
+     "plain_8b",
+     1
+    ],
+    [
+     "8 users, 3B with default settings",
+     "plain_3b",
+     2
+    ],
+    [
+     "8 users, 3B split between GPU and CPU",
+     "split_3b",
+     1
+    ]
+   ]
+  },
+  {
+   "title": "Waiting time",
+   "unit": "milliseconds, less is better",
+   "rows": [
+    [
+     "8 users send the same long text, 3B",
+     "shared_text",
+     0
+    ],
+    [
+     "4 users send the same long text, 8B",
+     "shared_text",
+     1
+    ],
+    [
+     "First token of a new prompt, 3B",
+     "new_prompt",
+     0
+    ],
+    [
+     "First token of a new prompt, 8B",
+     "new_prompt",
+     1
+    ]
+   ]
+  },
+  {
+   "title": "Long context of 32,768 tokens, 8B",
+   "unit": "tokens per second, more is better",
+   "rows": [
+    [
+     "1 user, 0.2.0 keeps 25,000 tokens",
+     "started_32k",
+     0
+    ],
+    [
+     "4 users, 0.2.0 keeps 25,000 tokens",
+     "started_32k",
+     1
+    ],
+    [
+     "1 user, all 32,768 tokens kept",
+     "whole_32k",
+     0
+    ],
+    [
+     "4 users, all 32,768 tokens kept",
+     "whole_32k",
+     1
+    ]
+   ]
+  }
+ ]
 }

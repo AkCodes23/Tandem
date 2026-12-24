@@ -35,7 +35,7 @@ For one user, speed is limited by how fast the weights can be read. Without draf
 
   Where several settings were tried, the tables show each one or the best.
 - **Order.** The engines take turns, with two servers per engine and case unless a table says otherwise.
-- **Warm GPU.** Each run first generates text until the GPU memory has held full speed for 8 seconds. The clocks are recorded. A run that spent more than 2% of its busy time at low clocks is marked or left out. This helps TANDEM, because its GPU [drops to low clocks more often](#after-idle-time).
+- **Warm GPU.** Except in the [comparison of the three programs](#version-020-against-010), each run first generates text until the GPU memory has held full speed for 8 seconds. The clocks are recorded. A run that spent more than 2% of its busy time at low clocks is marked or left out. This helps TANDEM, because its GPU [drops to low clocks more often](#after-idle-time).
 - **Temperature** is 0 unless stated.
 - **Slots.** A slot is one user that the server works for at the same time.
 - **Repeating the tests.** The scripts and texts of these tests are not in the repository, so you cannot repeat them exactly. The repository has [smaller test scripts](GETTING_STARTED.md#benchmarks).
@@ -43,11 +43,11 @@ For one user, speed is limited by how fast the weights can be read. Without draf
 ## Version 0.2.0 against 0.1.0
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/since-first-dark.svg">
-  <img src="images/since-first-light.svg" alt="Charts of TANDEM 0.1.0, TANDEM 0.2.0 and llama.cpp. First token of the last user when several send the same long text: 1,468, 499 and 604 ms for 8 users on Qwen2.5-3B, 3,155, 1,165 and 1,381 ms for 4 users on Qwen3-8B. Qwen3-8B started with 32,768 tokens: 36, 69 and 62 tokens per second for one user, 110, 268 and 228 for four. Two users with a drafter: 0.2.0 is 13 to 42 percent faster than 0.1.0 and 24 to 68 percent faster than llama.cpp." width="880">
+  <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.svg">
+  <img src="images/overview-light.svg" alt="Table with bars. TANDEM 0.2.0 compared with llama.cpp. One user: Chat, 8B with a drafter 24% faster, Reasoning, 8B with a drafter 34% faster, Code, 8B with a drafter 27% faster, Edit, 8B with a drafter 14% slower, Summary, 8B with a drafter 13% faster, 8B without a drafter 10% faster, 3B with default settings 13% faster, 3B split between GPU and CPU 9% faster. Several users, all together: 2 users, chat, 8B with a drafter 63% faster, 2 users, reasoning, 8B with a drafter 61% faster, 2 users, code, 8B with a drafter 49% faster, 2 users, edit, 8B with a drafter 68% faster, 2 users, summary, 8B with a drafter 24% faster, 4 users, chat, 8B with a drafter 33% faster, 4 users, reasoning, 8B with a drafter 3% faster, 4 users, code, 8B with a drafter level, 4 users, edit, 8B with a drafter 36% faster, 4 users, summary, 8B with a drafter 7% faster, 4 users, 8B without a drafter 13% faster, 8 users, 3B with default settings 27% faster, 8 users, 3B split between GPU and CPU 30% faster. Waiting time: 8 users send the same long text, 3B 21% faster, 4 users send the same long text, 8B 19% faster, First token of a new prompt, 3B 25% faster, First token of a new prompt, 8B 21% faster. Long context of 32,768 tokens, 8B: 1 user, 0.2.0 keeps 25,000 tokens 12% faster, 4 users, 0.2.0 keeps 25,000 tokens 18% faster, 1 user, all 32,768 tokens kept 43% slower, 4 users, all 32,768 tokens kept 49% slower." width="880">
 </picture>
 
-The three programs took turns on 24 December, with three servers each and the same prompts. Thinking was off. The tables show medians. Values for several users are for all of them together.
+The three programs took turns on 24 December, with three servers each and the same prompts. Each server got one short request first. The clocks were not recorded, except for the two rows with all 32,768 tokens. Thinking was off. The tables show medians. Values for several users are for all of them together.
 
 **Without a drafter.** TANDEM copies drafts from the chat on Qwen2.5-3B, which is its default, and does not draft on Qwen3-8B. llama.cpp does not draft.
 
@@ -84,7 +84,7 @@ The three programs took turns on 24 December, with three servers each and the sa
 | 4 users, 0.2.0 | **244.6** | **511.2** | **387.6** | **393.2** | **212.1** |
 | 4 users, llama.cpp | 183.7 | 497.1 | **386.4** | 288.8 | 198.7 |
 
-This test has one text per task and answers of up to 320 tokens for one user and 256 for more. Values within 2% of the best are bold. With one user both versions write the same answers at the same speed. With several users the answers of the versions can differ, because larger passes round differently. llama.cpp is 16% faster on the edit text with one user. The [next section](#one-user) has six texts per task.
+This test has one text per task and answers of up to 320 tokens for one user and 256 for more. Values within 2% of the best are bold. With one user both versions write the same answers at the same speed. In one of the three rounds each program was slower in most tasks, and the medians leave these rounds out. With several users the answers of the versions can differ, because larger passes round differently. llama.cpp is 16% faster on the edit text with one user. The [next section](#one-user) has six texts per task.
 
 **Qwen2.5-3B with 20 of 36 layers on the GPU,** without drafting
 
@@ -161,7 +161,7 @@ Only two of llama.cpp's n-gram modes were run here. In an earlier test of 0.1.0 
 
 ### Without drafting
 
-On a warm GPU the lead was then only 2 to 12% in the tests of both versions, because both engines are close to the speed of the GPU memory. [Long prompts](#long-prompts) and [Models that do not fit](#models-that-do-not-fit) have the numbers.
+On a warm GPU the lead for one user was then only 2 to 12% in the tests of both versions, because both engines are close to the speed of the GPU memory. [Long prompts](#long-prompts) and [Models that do not fit](#models-that-do-not-fit) have the numbers.
 
 ## Many users
 

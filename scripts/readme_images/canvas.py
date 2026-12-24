@@ -80,4 +80,5 @@ class Canvas:
             x += width
 
     def svg(self):
-        return self.head + self.style + "".join(self.parts) + "</svg>\n"
+        ground = f'<rect width="100%" height="100%" rx="10" fill="{self.color("surface")}"/>'
+        return self.head + self.style + ground + "".join(self.parts) + "</svg>\n"

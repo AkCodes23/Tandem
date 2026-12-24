@@ -6,9 +6,9 @@ from . import charts, diagrams
 FOLDER = Path(__file__).resolve().parents[2] / "docs" / "images"
 IMAGES = {
     "glance": charts.glance,
+    "overview": charts.overview,
     "one-user": charts.one_user,
     "many-users": charts.many_users,
-    "since-first": charts.since_first,
     "waiting": charts.waiting,
     "long-context": charts.long_context,
     "after-idle": charts.after_idle,

@@ -4,7 +4,7 @@ TANDEM is in development. Until 1.0, any version may change options and file for
 
 ## v0.2.0
 
-Released on 24 December 2026.
+Released on 24 December 2026. The [release notes](docs/releases/0.2.0.md) have the results and explain the changes.
 
 ### Faster
 
@@ -42,7 +42,7 @@ Released on 24 December 2026.
 
 ## v0.1.0
 
-In development since December 2026. This is the first public version.
+Released on 23 December 2026. This is the first public version. The [release notes](docs/releases/0.1.0.md) have its results.
 
 - **Engine.** One program for GGUF models of the `llama`, `qwen2` and `qwen3` families, in Rust and CUDA without external crates.
 - **Many users.** Requests join and leave a running batch. Prompts that start the same way share that part of the KV cache. Requests wait in a queue when the cache is full.
