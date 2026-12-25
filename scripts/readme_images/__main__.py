@@ -29,6 +29,17 @@ IMAGES = {
 def main():
     data = json.loads((FOLDER / "results.json").read_text(encoding="utf-8"))
     for name, draw in IMAGES.items():
+        if name == "glance" and "cards" not in data:
+            continue
+        if name in ("one-user", "users-with-drafter", "many-users", "waiting"):
+            needed = {
+                "one-user": ("one_user_8b", "one_user_3b"),
+                "users-with-drafter": ("drafter_average",),
+                "many-users": ("in_time", "users_new"),
+                "waiting": ("pause", "long_prompt"),
+            }[name]
+            if any(key not in data.get("tests", {}) for key in needed):
+                continue
         for theme in ("light", "dark"):
             (FOLDER / f"{name}-{theme}.svg").write_text(draw(theme, data), encoding="utf-8", newline="\n")
 

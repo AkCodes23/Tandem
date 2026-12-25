@@ -1,6 +1,6 @@
 # Getting started
 
-This page explains how to build, run and call TANDEM v0.2.1, which is in development. [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works, and [BENCHMARKS.md](BENCHMARKS.md) has the measurements.
+This page explains how to build, run and call TANDEM `v0.2.1`. [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works, and [BENCHMARKS.md](BENCHMARKS.md) has the measurements.
 
 [Requirements](#requirements) · [Build](#build) · [Models](#models) · [Run and serve](#run-and-serve) · [Options](#options) · [HTTP API](#http-api) · [Benchmarks](#benchmarks) · [Troubleshooting](#troubleshooting)
 
@@ -139,7 +139,7 @@ These are the fields of `/v1/chat/completions`:
 - **Streaming.** Each event is a `chat.completion.chunk`. The last one has the finish reason and `usage`, and `data: [DONE]` follows it. An error before the first token comes as a normal HTTP error. A later error comes as an event with an `error` object.
 - **Finish reasons.** `stop`, `length`, `tool_calls`, or `deadline` when the time limit cut the answer.
 - **Stop texts and tools.** With `stop`, the arguments of a tool call are held back and sent together when they are complete.
-- **Schemas.** TANDEM refuses a schema in `response_format`, or in a tool with `strict: true`, that it cannot follow exactly. Unsupported keywords include `pattern`, `format` and number ranges on type `number`. TANDEM follows other tools loosely, and the header `X-Tandem-Schema-Relaxed` says what changed.
+- **Schemas.** TANDEM supports `oneOf` schemas and refuses a schema in `response_format`, or in a tool with `strict: true`, that it cannot follow exactly. Unsupported keywords include `pattern`, `format` and number ranges on type `number`. TANDEM follows other tools loosely, and the header `X-Tandem-Schema-Relaxed` says what changed.
 
 | Status | Code | Reason |
 |---|---|---|
@@ -148,7 +148,7 @@ These are the fields of `/v1/chat/completions`:
 | 401 | `invalid_api_key` | The key is missing or wrong |
 | 403 | `forbidden_origin` | The request came from another web site or used an unexpected host name |
 | 404, 405 | `not_found`, `method_not_allowed` | Wrong path or method |
-| 408, 413, 431 | `bad_request` | The client was silent for 5 seconds or needed too long (5 seconds for the headers, 15 for the whole request), the body is over 2 MiB, or the headers are over 16 KiB |
+| 408, 413, 431 | `bad_request` | The client was silent for 5 seconds or needed too long (5 seconds for the headers, 15 for the whole request), the body is over 32 MiB, or the headers are over 16 KiB |
 | 429 | `rate_limit_exceeded` | Queue full, or the request would miss its time limit. See `Retry-After` |
 | 500 | `generation_failed` | The engine failed while it computed the answer |
 | 503 | `connection_limit`, `engine_unavailable` | Too many connections, or the engine has stopped |

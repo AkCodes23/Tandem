@@ -325,30 +325,35 @@
      "Chat",
      142.7,
      140.4,
+     null,
      113.3
     ],
     [
      "Reasoning",
      360.1,
      359.0,
+     null,
      268.2
     ],
     [
      "Code",
      312.3,
      311.4,
+     null,
      244.9
     ],
     [
      "Edit",
      392.9,
      400.2,
+     null,
      466.1
     ],
     [
      "Summary",
      163.1,
      162.7,
+     null,
      143.6
     ]
    ]
@@ -361,30 +366,35 @@
      "Chat",
      161.68,
      196.401,
+     null,
      195.895
     ],
     [
      "Reasoning",
      358.558,
      469.963,
+     null,
      399.01
     ],
     [
      "Code",
      250.763,
      349.516,
+     null,
      317.1
     ],
     [
      "Edit",
      372.947,
      433.456,
+     null,
      348.515
     ],
     [
      "Summary",
      167.733,
      206.313,
+     null,
      193.483
     ]
    ],
@@ -419,30 +429,35 @@
      "Chat",
      240.062,
      238.825,
+     null,
      258.117
     ],
     [
      "Reasoning",
      495.022,
      496.067,
+     null,
      543.741
     ],
     [
      "Code",
      371.302,
      378.036,
+     null,
      478.495
     ],
     [
      "Edit",
      420.689,
      387.395,
+     null,
      340.496
     ],
     [
      "Summary",
      194.515,
      204.746,
+     null,
      232.018
     ]
    ],
@@ -477,18 +492,21 @@
      "1 user",
      160.2,
      164.5,
+     null,
      145.3
     ],
     [
      "4 users",
      598.1,
      597.8,
+     null,
      492.3
     ],
     [
      "8 users",
      1153.9,
      1147.9,
+     null,
      905.8
     ]
    ]
@@ -501,12 +519,14 @@
      "1 user",
      69.1,
      69.9,
+     null,
      63.7
     ],
     [
      "4 users",
      270.7,
      275.0,
+     null,
      243.2
     ]
    ]
@@ -519,12 +539,14 @@
      "1 user",
      48.7,
      48.5,
+     null,
      44.7
     ],
     [
      "8 users",
      260.3,
      290.0,
+     null,
      223.0
     ]
    ]
@@ -538,12 +560,14 @@
      "8 users, 3B",
      1467.5,
      499.1,
+     null,
      603.6
     ],
     [
      "4 users, 8B",
      3155.2,
      1164.6,
+     null,
      1380.7
     ]
    ]
@@ -556,12 +580,14 @@
      "1 user",
      35.7,
      69.47,
+     null,
      62.3
     ],
     [
      "4 users",
      109.7,
      268.1,
+     null,
      227.8
     ]
    ]
@@ -575,12 +601,14 @@
      "Qwen2.5-3B",
      301,
      303,
+     null,
      379
     ],
     [
      "Qwen3-8B",
      740,
      739,
+     null,
      897
     ]
    ]
@@ -593,12 +621,14 @@
      "1 user",
      null,
      34.8,
+     null,
      61.5
     ],
     [
      "4 users",
      null,
      111.7,
+     null,
      220.8
     ]
    ]
@@ -611,30 +641,35 @@
      "Chat",
      134.984,
      138.438,
+     null,
      120.889
     ],
     [
      "Reasoning",
      338.519,
      346.618,
+     null,
      295.346
     ],
     [
      "Code",
      246.696,
      246.473,
+     null,
      205.799
     ],
     [
      "Edit",
      456.566,
      448.821,
+     null,
      348.073
     ],
     [
      "Summary",
      168.17,
      169.045,
+     null,
      158.318
     ]
    ],
@@ -669,30 +704,35 @@
      "Chat",
      159.453,
      221.793,
+     null,
      183.068
     ],
     [
      "Reasoning",
      399.318,
      510.157,
+     null,
      413.656
     ],
     [
      "Code",
      277.222,
      392.827,
+     null,
      362.855
     ],
     [
      "Edit",
      311.876,
      364.127,
+     null,
      342.076
     ],
     [
      "Summary",
      179.751,
      205.127,
+     null,
      243.175
     ]
    ],
@@ -718,113 +758,213 @@
      243.175
     ]
    ]
+  },
+  "v021_8b_1u": {
+   "title": "One user, Qwen3-8B with a drafter (25 December 2026)",
+   "better": "higher",
+   "rows": [
+    [
+     "Chat",
+     null,
+     137.18,
+     137.51,
+     107.21
+    ],
+    [
+     "Reasoning",
+     null,
+     349.53,
+     351.61,
+     276.4
+    ],
+    [
+     "Code",
+     null,
+     213.33,
+     214.04,
+     165.42
+    ],
+    [
+     "Edit",
+     null,
+     464.93,
+     498.32,
+     338.84
+    ],
+    [
+     "Summary",
+     null,
+     181.56,
+     180.6,
+     146.42
+    ]
+   ]
+  },
+  "v021_8b_4u": {
+   "title": "Four distinct users, Qwen3-8B with a drafter (25 December 2026)",
+   "better": "higher",
+   "rows": [
+    [
+     "Chat",
+     null,
+     236.01,
+     350.8,
+     237.13
+    ],
+    [
+     "Reasoning",
+     null,
+     357.27,
+     509.71,
+     385.32
+    ],
+    [
+     "Code",
+     null,
+     283.31,
+     419.44,
+     315.42
+    ],
+    [
+     "Edit",
+     null,
+     257.58,
+     291.55,
+     243.31
+    ],
+    [
+     "Summary",
+     null,
+     158.73,
+     185.62,
+     158.45
+    ]
+   ]
+  },
+  "v021_3b_16u": {
+   "title": "Sixteen users, Qwen2.5-3B without drafting (25 December 2026)",
+   "better": "higher",
+   "rows": [
+    [
+     "16 users, 3B plain",
+     null,
+     1898.66,
+     1891.91,
+     1260.92
+    ]
+   ]
+  },
+  "v021_tuned": {
+   "title": "Final tuned 0.2.1 headline values",
+   "better": "higher",
+   "rows": [
+    [
+     "Code, 8B, 4 users",
+     null,
+     283.31,
+     432.63,
+     315.42
+    ],
+    [
+     "Chat, 8B, 4 users",
+     null,
+     236.01,
+     357.13,
+     237.13
+    ],
+    [
+     "Edit, 8B, 1 user",
+     null,
+     464.93,
+     516.33,
+     338.84
+    ],
+    [
+     "16 users, 3B plain",
+     null,
+     1898.66,
+     1908.45,
+     1260.92
+    ]
+   ]
   }
  },
  "overview": [
   {
-   "title": "One user",
+   "title": "One user, Qwen3-8B with a drafter (0.2.1, 25 Dec)",
    "unit": "tokens per second, more is better",
    "rows": [
     [
      "Chat, 8B with a drafter",
-     "one_user_8b",
+     "v021_8b_1u",
      0
     ],
     [
      "Reasoning, 8B with a drafter",
-     "one_user_8b",
+     "v021_8b_1u",
      1
     ],
     [
      "Code, 8B with a drafter",
-     "one_user_8b",
+     "v021_8b_1u",
      2
     ],
     [
      "Edit, 8B with a drafter",
-     "one_user_8b",
+     "v021_8b_1u",
      3
     ],
     [
      "Summary, 8B with a drafter",
-     "one_user_8b",
+     "v021_8b_1u",
      4
-    ],
-    [
-     "One more edit text, 8B with a drafter",
-     "one_text_8b",
-     3
-    ],
-    [
-     "8B without a drafter",
-     "plain_8b",
-     0
-    ],
-    [
-     "3B with default settings",
-     "plain_3b",
-     0
-    ],
-    [
-     "3B split between GPU and CPU",
-     "split_3b",
-     0
     ]
    ]
   },
   {
-   "title": "Several users, all together",
+   "title": "Four distinct users, Qwen3-8B with a drafter (0.2.1, 25 Dec)",
    "unit": "tokens per second, more is better",
    "rows": [
     [
-     "2 users, chat, 8B with a drafter",
-     "two_users_8b",
-     0
-    ],
-    [
-     "2 users, reasoning, 8B with a drafter",
-     "two_users_8b",
-     1
-    ],
-    [
-     "2 users, code, 8B with a drafter",
-     "two_users_8b",
-     2
-    ],
-    [
-     "2 users, edit, 8B with a drafter",
-     "two_users_8b",
-     3
-    ],
-    [
-     "2 users, summary, 8B with a drafter",
-     "two_users_8b",
-     4
-    ],
-    [
      "4 users, chat, 8B with a drafter",
-     "four_users_8b",
+     "v021_8b_4u",
      0
     ],
     [
      "4 users, reasoning, 8B with a drafter",
-     "four_users_8b",
+     "v021_8b_4u",
      1
     ],
     [
      "4 users, code, 8B with a drafter",
-     "four_users_8b",
+     "v021_8b_4u",
      2
     ],
     [
      "4 users, edit, 8B with a drafter",
-     "four_users_8b",
+     "v021_8b_4u",
      3
     ],
     [
      "4 users, summary, 8B with a drafter",
-     "four_users_8b",
+     "v021_8b_4u",
      4
+    ]
+   ]
+  },
+  {
+   "title": "Without a drafter (0.2.1 for 16 users on 3B, 0.2.0 for earlier rows)",
+   "unit": "tokens per second, more is better",
+   "rows": [
+    [
+     "16 users, 3B without drafting",
+     "v021_3b_16u",
+     0
+    ],
+    [
+     "1 user, 8B without a drafter",
+     "plain_8b",
+     0
     ],
     [
      "4 users, 8B without a drafter",
@@ -832,9 +972,19 @@
      1
     ],
     [
+     "1 user, 3B with default settings",
+     "plain_3b",
+     0
+    ],
+    [
      "8 users, 3B with default settings",
      "plain_3b",
      2
+    ],
+    [
+     "1 user, 3B split between GPU and CPU",
+     "split_3b",
+     0
     ],
     [
      "8 users, 3B split between GPU and CPU",
@@ -844,7 +994,7 @@
    ]
   },
   {
-   "title": "Waiting time",
+   "title": "Waiting time (0.2.0)",
    "unit": "milliseconds, less is better",
    "rows": [
     [
@@ -870,7 +1020,7 @@
    ]
   },
   {
-   "title": "Long context of 32,768 tokens, 8B",
+   "title": "Long context of 32,768 tokens, 8B (0.2.0)",
    "unit": "tokens per second, more is better",
    "rows": [
     [
@@ -895,5 +1045,27 @@
     ]
    ]
   }
+ ],
+ "cards": [
+  [
+   "Code, 8B, 4 users",
+   "v021_tuned",
+   0
+  ],
+  [
+   "Chat, 8B, 4 users",
+   "v021_tuned",
+   1
+  ],
+  [
+   "Edit, 8B, 1 user",
+   "v021_tuned",
+   2
+  ],
+  [
+   "16 users, 3B plain",
+   "v021_tuned",
+   3
+  ]
  ]
 }

@@ -215,10 +215,10 @@ There is also `unsafe` code for CPU vector instructions, which run only after a 
 | GPU kernels against CPU references | `attention_ops`, `batched_ops`, `fused_heads` | The GPU |
 | GPU memory that grows | `growing_kv` | The GPU and model files |
 | GPU kernels against PyTorch | `numerical_ops` | The GPU, and reference files from `scripts/gen_torch_refs.py` |
-| Whole engine | `batched_engine`, `cpu_gpu_parity`, `e2e_parity`, `draft_model`, `speculative_parity`, `prompt_store`, `serve_e2e_gpu`, `vram_limit`, `token_table`, `greedy_token`, `gguf_tokenizer_parity` | The GPU and model files |
+| Whole engine | `batched_engine`, `cpu_gpu_parity`, `e2e_parity`, `draft_model`, `shared_draft`, `speculative_parity`, `prompt_store`, `serve_e2e_gpu`, `vram_limit`, `token_table`, `greedy_token`, `gguf_tokenizer_parity`, `wide_rows_faults` | The GPU and model files |
 | Timing runs, marked `#[ignore]` | `cpu_gemm_bench`, `speculative_cost`, parts of others | An idle machine. Most need the GPU and model files |
 
-The tests look for models in the `models` folder. If a file is missing, the test fails. Set `TANDEM_SKIP_MISSING_MODELS=1` to skip the engine tests that support it. `chat_template`, `next_turn`, `prompt_store`, `serve_e2e_gpu` and the vocabulary test still fail.
+The tests look for models in the `models` folder. If a file is missing, the test fails. Set `TANDEM_SKIP_MISSING_MODELS=1` to skip the engine tests that support it, including `serve_e2e_gpu`. `chat_template`, `next_turn`, `prompt_store` and the vocabulary test still fail without models.
 
 ---
 

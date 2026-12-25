@@ -17,6 +17,8 @@ LEVEL = 2
 
 
 def shown(value, unit=""):
+    if value is None:
+        return "not run"
     if unit == "s":
         return f"{value / 1000:.2f} s"
     text = f"{value:.1f}" if unit == "%" and 99.5 <= value < 100 else f"{int(value + 0.5):,}"
@@ -33,7 +35,8 @@ def change_between(ours, theirs, better):
 
 def change(test, index, over=OTHER):
     row = test["rows"][index]
-    return change_between(row[NOW], row[over], test["better"])
+    ours = row[NOW] if row[NOW] is not None else row[SECOND]
+    return change_between(ours, row[over], test["better"])
 
 
 def verdict(percent):
@@ -227,16 +230,21 @@ def overview_text(data):
 
 
 def overview_row(c, y, label, row, unit, percent, scale, places, zero):
+    is_now = row[NOW] is not None
     c.text(20, y + 18, label, 14, "ink")
     for program, x in places.items():
         _, _, ink, weight = PROGRAMS[program]
-        c.text(x, y + 18, shown(row[program], unit), 14, ink, weight, "end")
+        if not is_now and program == NOW:
+            c.text(x, y + 18, "not run", 13, "soft", 400, "end")
+        else:
+            c.text(x, y + 18, shown(row[program], unit), 14, ink, weight, "end")
     length = 0 if abs(percent) <= LEVEL else percent * scale
     if length > 0:
-        c.bar(zero, y + 6, length, 16, "tandem")
+        c.bar(zero, y + 6, length, 16, "tandem" if is_now else "second")
     elif length < 0:
-        c.rect(zero + length, y + 6, -length, 16, "cpu", 4)
-    c.text(zero + max(length, 0) + 9, y + 18, verdict(percent), 14, "ink", 600)
+        c.rect(zero + length, y + 6, -length, 16, "cpu" if is_now else "second", 4)
+    text = verdict(percent) if is_now else f"0.2.0: {verdict(percent)}"
+    c.text(zero + max(length, 0) + 9, y + 18, text, 13.5 if not is_now else 14, "soft" if not is_now else "ink", 400 if not is_now else 600)
 
 
 def overview(theme, data):
@@ -288,6 +296,9 @@ def glance(theme, data):
         c.rect(x, 2, 211, 139, "card", 10)
         c.text(x + 16, 42, shown(now, unit or "tok/s"), 30, "tandem", 700)
         c.text(x + 16, 66, label, 13.5, "ink")
-        for line, (program, value) in enumerate((("llama.cpp", other), ("TANDEM 0.2.0", second), ("TANDEM 0.1.0", first))):
+        lines = [("llama.cpp", other), ("TANDEM 0.2.0", second)]
+        if first is not None:
+            lines.append(("TANDEM 0.1.0", first))
+        for line, (program, value) in enumerate(lines):
             c.text(x + 16, 88 + line * 19, f"{program}: {shown(value, unit)}", 13, "soft")
     return c.svg()
