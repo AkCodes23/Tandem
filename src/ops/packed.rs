@@ -299,7 +299,9 @@ impl PackedOps {
     }
 
     pub fn can_gate(&self, gate_up: &PackedWeight, n_rows: u32) -> bool {
+        let gates = gate_up.out_dim / (2 * GROUP_OUTS as u32);
         gate_up.out_dim % (2 * ACT_UNIT_VALUES as u32) == 0
+            && gates % LAUNCH_WARPS == 0
             && !fits_split(gate_up.out_dim, n_rows)
             && self.kernels("PackedOps::can_gate", gate_up.dtype).is_ok_and(|(kernels, _)| kernels.gated.is_some())
     }

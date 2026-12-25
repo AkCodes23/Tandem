@@ -520,18 +520,16 @@ TANDEM_DEVICE_INLINE void multiply_gated(
     const unsigned int row0 = blockIdx.x * TILES * 8u;
     const unsigned int gate = blockIdx.y * WARPS + (threadIdx.x >> 5u);
     const unsigned int gate_count = out_dim / (2u * GROUP_OUTS);
-    const bool active = gate < gate_count;
+    if (gate >= gate_count) {
+        return;
+    }
+    const unsigned int index[2] = {gate, gate + gate_count};
     float acc[2][TILES][4];
-    if (active) {
-        const unsigned int index[2] = {gate, gate + gate_count};
-        sum_groups<F, 2, TILES, WARPS>(w, x, index, row0, in_dim, n_rows, l, acc);
-        #pragma unroll
-        for (int i = 0; i < TILES * 4; ++i) {
-            float& value = acc[0][i >> 2][i & 3];
-            value = tandem_swiglu(value, acc[1][i >> 2][i & 3]);
-        }
-    } else {
-        clear_sums<2, TILES>(acc);
+    sum_groups<F, 2, TILES, WARPS>(w, x, index, row0, in_dim, n_rows, l, acc);
+    #pragma unroll
+    for (int i = 0; i < TILES * 4; ++i) {
+        float& value = acc[0][i >> 2][i & 3];
+        value = tandem_swiglu(value, acc[1][i >> 2][i & 3]);
     }
     tandem_store_act_blocks<TILES, WARPS>(
         reinterpret_cast<unsigned char*>(out), acc[0], gate, row0, out_dim / 2u, n_rows, l.group, l.quad);

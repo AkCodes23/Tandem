@@ -49,10 +49,9 @@ struct Round {
     promised: f32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct UnusedCopy {
     start: usize,
-    tokens: Vec<u32>,
     class: usize,
 }
 
@@ -76,6 +75,7 @@ pub struct Speculator {
     wait: usize,
     round: Option<Round>,
     unused_copy: Option<UnusedCopy>,
+    unused_tokens: Vec<u32>,
     drafted: u64,
     accepted: u64,
     rounds: u64,
@@ -130,6 +130,7 @@ impl Speculator {
             wait: FIRST_WAIT,
             round: None,
             unused_copy: None,
+            unused_tokens: Vec::new(),
             drafted: 0,
             accepted: 0,
             rounds: 0,
@@ -315,19 +316,20 @@ impl Speculator {
 
     fn copy_ahead(&mut self, history: &[u32], budget: usize) -> (Vec<u32>, f32) {
         let (tokens, chance) = self.context.offer(history, budget);
-        self.unused_copy =
-            Some(UnusedCopy { start: history.len(), tokens: tokens.clone(), class: self.context.drafted_class });
+        self.unused_tokens.clear();
+        self.unused_tokens.extend_from_slice(&tokens);
+        self.unused_copy = Some(UnusedCopy { start: history.len(), class: self.context.drafted_class });
         (tokens, chance)
     }
 
     fn score_unused_copy(&mut self, history: &[u32]) {
-        let Some(UnusedCopy { start, tokens, class }) = self.unused_copy.take() else {
+        let Some(UnusedCopy { start, class }) = self.unused_copy.take() else {
             return;
         };
         let written = history.get(start..).unwrap_or_default();
-        let compared = tokens.len().min(written.len());
+        let compared = self.unused_tokens.len().min(written.len());
         if compared > 0 {
-            let right = tokens.iter().zip(written).take_while(|(copied, real)| copied == real).count();
+            let right = self.unused_tokens.iter().zip(written).take_while(|(copied, real)| copied == real).count();
             self.context.score(class, compared, right);
         }
     }

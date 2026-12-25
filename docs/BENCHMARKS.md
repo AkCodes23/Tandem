@@ -1,6 +1,6 @@
 # Benchmarks
 
-This page compares TANDEM with llama.cpp on one laptop, with the same model files. Version 0.2.1 adds clock-gated measurements below; historical tables are from 22 to 24 December 2026 for versions 0.1.0 and 0.2.0. Sections marked *0.1.0* were measured with that version and not repeated. The samples are small, so treat differences of a few percent as noise. In most tables the better result is bold.
+This page compares TANDEM with llama.cpp on one laptop, with the same model files. Version 0.2.1 ran the full clock-gated matrix on 25 December 2026; historical tables for versions 0.1.0 and 0.2.0 are from 22 to 24 December 2026. Sections marked *0.1.0* were measured with that version and not repeated. The samples are small, so treat differences of a few percent as noise. In most tables the better result is bold.
 
 [Test machine](#test-machine) · [Rules](#rules) · [Version 0.2.1](#version-021) · [Version 0.2.0](#version-020-against-010) · [One user](#one-user) · [Many users](#many-users) · [Waiting](#waiting) · [Long prompts](#long-prompts) · [Models that do not fit](#models-that-do-not-fit) · [Accuracy](#accuracy) · [After idle time](#after-idle-time) · [What was not measured](#what-was-not-measured)
 
@@ -42,46 +42,32 @@ For one user, speed is limited by how fast weights are read. Without drafting, e
 
 ## Version 0.2.1
 
-Measured on 25 December 2026 with a 250 ms `nvidia-smi` clock monitor (`valid=True`, `0.0%` slow samples, `0` errors across every run). Qwen3-8B rows ran with `/no_think`, `temperature=0`, and a `Q8_0` KV cache beside DFlash2. `llama.cpp b13581` used `--spec-draft-n-max 15` for 1 user and `7` for 4 users. Cells show median tokens per second with min-max range.
+Measured on 25 December 2026 from commit `0344eaf` with a persistent `nvidia-smi -lms 250` clock stream (`valid=True`, `0.0%` slow samples, `0` errors across every run). Qwen3-8B rows ran with `/no_think`, `temperature=0`, and a `Q8_0` KV cache beside DFlash2. `llama.cpp b13581` used `--spec-draft-n-max 15` for 1 user and `7` for 4 users. Cells show median tokens per second with min-max range (`n=3` per workload).
 
 **Side by side (`0.1.0`, `0.2.0`, `0.2.1`, `llama.cpp b13581`)**
 
-`0.2.1 (direct)` and `llama.cpp` ran in the same 3-round alternating session, and the percentage column compares those two. `0.2.1 (final)` comes from the 2-round clock-gated A/B tuning pass that followed. `0.1.0` was not run on this prompt set.
+`0.2.1` and `llama.cpp` ran in the same 3-round alternating session (`f1_8b_1u`, `f2_8b_4u`, `f3_3b_16u`). `0.2.0` comes from the earlier paired run on the same prompt set. `0.1.0` was not run on this prompt set.
 
-| Workload | `0.1.0` | `0.2.0` | `0.2.1` (direct) | `0.2.1` (final) | `llama.cpp` | `0.2.1` (direct) vs `llama.cpp` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8B + DFlash2, 1 user, chat | not run | 137.18 (136.09-137.67) | 137.51 (136.60-137.69) | **139.33** (139.13-139.54) | 107.21 (105.26-108.26) | +28.3% |
-| 8B + DFlash2, 1 user, reason | not run | 349.53 (341.85-350.50) | 351.61 (350.56-352.46) | **355.12** (354.85-355.38) | 276.40 (268.18-278.85) | +27.2% |
-| 8B + DFlash2, 1 user, code | not run | 213.33 (213.00-213.52) | 214.04 (213.96-214.06) | **216.63** (216.63-216.63) | 165.42 (165.04-169.14) | +29.4% |
-| 8B + DFlash2, 1 user, edit | not run | 464.93 (417.54-489.29) | 498.32 (484.33-498.66) | **516.33** (505.33-527.32) | 338.84 (337.16-340.27) | +47.1% |
-| 8B + DFlash2, 1 user, summary | not run | 181.56 (181.16-185.51) | 180.60 (179.93-184.64) | **184.46** (180.29-188.63) | 146.42 (146.28-148.32) | +23.3% |
-| 8B + DFlash2, 4 users, chat | not run | 236.01 (231.09-241.06) | 350.80 (350.50-352.22) | **357.13** (356.75-357.52) | 237.13 (222.40-237.51) | +47.9% |
-| 8B + DFlash2, 4 users, reason | not run | 357.27 (351.45-360.67) | 509.71 (508.68-528.52) | **533.74** (529.74-537.73) | 385.32 (378.12-388.83) | +32.3% |
-| 8B + DFlash2, 4 users, code | not run | 283.31 (272.50-283.64) | 419.44 (418.23-421.16) | **432.63** (431.93-433.34) | 315.42 (302.80-318.58) | +33.0% |
-| 8B + DFlash2, 4 users, edit | not run | 257.58 (256.85-270.05) | 291.55 (289.61-292.32) | **303.81** (301.64-305.99) | 243.31 (242.00-245.28) | +19.8% |
-| 8B + DFlash2, 4 users, summary | not run | 158.73 (156.42-159.41) | 185.62 (184.10-188.33) | **194.14** (192.13-196.15) | 158.45 (158.43-158.85) | +17.1% |
-| 3B plain, 16 users, agg tok/s | not run | 1,898.66 (1,888.06-1,906.74) | 1,891.91 (1,863.92-1,908.64) | **1,908.45** (1,878.75-1,938.15) | 1,260.92 (1,257.99-1,269.34) | +50.0% |
-
-**Tuning A/B (before vs after tuning, `n=2`, `0.0%` slow, `0` errors)**
-
-| Suite | Metric | Before tuning | After tuning | Delta | Parity |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 8B + DFlash2, 1 user | chat | 137.72 (137.59-137.85) | **139.33** (139.13-139.54) | +1.17% | 16/16 |
-| 8B + DFlash2, 1 user | reason | 350.74 (350.31-351.16) | **355.12** (354.85-355.38) | +1.25% | 16/16 |
-| 8B + DFlash2, 1 user | code | 213.72 (213.66-213.79) | **216.63** (216.63-216.63) | +1.36% | 16/16 |
-| 8B + DFlash2, 1 user | edit | 490.86 (481.11-500.61) | **516.33** (505.33-527.32) | +5.19% | 16/16 |
-| 8B + DFlash2, 1 user | summary | 180.67 (180.51-180.83) | **184.46** (180.29-188.63) | +2.10% | 16/16 |
-| 8B + DFlash2, 1 user | med_ctx (`inp=519`) | 162.29 (161.84-162.74) | **163.86** (163.80-163.92) | +0.97% | 16/16 |
-| 8B + DFlash2, 4 users | chat | 354.96 (354.93-354.98) | **357.13** (356.75-357.52) | +0.61% | 18/20 |
-| 8B + DFlash2, 4 users | reason | 533.40 (532.76-534.05) | **533.74** (529.74-537.73) | +0.06% | 18/20 |
-| 8B + DFlash2, 4 users | code | **436.15** (430.96-441.35) | 432.63 (431.93-433.34) | -0.81% | 18/20 |
-| 8B + DFlash2, 4 users | edit | 304.04 (303.10-304.98) | 303.81 (301.64-305.99) | -0.08% | 18/20 |
-| 8B + DFlash2, 4 users | summary | 192.74 (190.54-194.93) | **194.14** (192.13-196.15) | +0.73% | 18/20 |
-| 3B plain, 16 users | agg tok/s | 1,868.21 (1,836.23-1,900.19) | **1,908.45** (1,878.75-1,938.15) | +2.15% | 16/16 |
+| Workload | `0.1.0` | `0.2.0` | `0.2.1` | `llama.cpp` | `0.2.1` vs `llama.cpp` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8B + DFlash2, 1 user, chat | not run | 137.18 (136.09-137.67) | **137.82** (130.27-138.04) | 105.75 (102.85-108.73) | +30.3% |
+| 8B + DFlash2, 1 user, reason | not run | 349.53 (341.85-350.50) | **353.35** (348.29-354.10) | 271.08 (264.80-272.29) | +30.3% |
+| 8B + DFlash2, 1 user, code | not run | 213.33 (213.00-213.52) | **215.24** (215.05-215.58) | 162.04 (159.16-164.08) | +32.8% |
+| 8B + DFlash2, 1 user, edit | not run | 464.93 (417.54-489.29) | **483.76** (479.95-498.57) | 324.35 (312.25-338.39) | +49.1% |
+| 8B + DFlash2, 1 user, summary | not run | **181.56** (181.16-185.51) | 179.73 (179.13-179.77) | 139.85 (138.08-145.39) | +28.5% |
+| 8B + DFlash2, 4 users, chat | not run | 236.01 (231.09-241.06) | **337.62** (322.47-346.92) | 212.92 (136.93-220.52) | +58.6% |
+| 8B + DFlash2, 4 users, reason | not run | 357.27 (351.45-360.67) | **516.63** (488.50-529.49) | 364.90 (310.70-400.94) | +41.6% |
+| 8B + DFlash2, 4 users, code | not run | 283.31 (272.50-283.64) | **423.16** (400.79-444.61) | 288.50 (263.38-319.29) | +46.7% |
+| 8B + DFlash2, 4 users, edit | not run | 257.58 (256.85-270.05) | **285.55** (284.07-289.97) | 224.48 (165.85-241.47) | +27.2% |
+| 8B + DFlash2, 4 users, summary | not run | 158.73 (156.42-159.41) | **181.39** (178.45-189.06) | 142.31 (111.39-157.80) | +27.5% |
+| 3B plain, 16 users, agg tok/s | not run | **1,898.66** (1,888.06-1,906.74) | 1,877.03 (1,777.37-1,920.03) | 1,244.01 (1,170.59-1,269.89) | +50.9% |
 
 Notes on `0.2.1`.
-- Arena VRAM dropped `22.90 MiB` on Qwen3-8B with DFlash2 (`5,338.24` to `5,315.34 MiB`) and `35.20 MiB` on Qwen2.5-3B (`2,217.09` to `2,181.89 MiB`).
-- In 4-user shared drafting, `nvidia-smi` reports `SW_POWER_CAP (0x4)` at 103 to 110 W and shifts GDDR7 from `P2 (11,001 MHz)` to `P4 (9,001 MHz)` while holding SM clocks near 2,677 to 2,700 MHz.
+- Fixed `packed_q4_k_gated` local-memory spills in `kernels/packed.cu` (`88/92/84` to `32/32/32` bytes), cutting 8B 6,000-character prompt TTFT by `19.00 ms` (`-2.57%`) on `n=5` interleaved A/B runs.
+- Widened split greedy selection in `src/ops/gpu.rs` up to `64` rows with zero extra VRAM (`8 KiB` partials buffer reused), and added power-of-two specialization for `BlockConv` in `kernels/dflash.cu`.
+- Replaced per-round `tokens.clone()` in `src/speculative/choice.rs` with a reusable buffer, and switched `GpuClockSampler` in `scripts/bench_serving.py` to one persistent `nvidia-smi -lms` stream.
+- Arena VRAM dropped `22.90 MiB` on Qwen3-8B with DFlash2 (`5,338.24` to `5,315.34 MiB`) and `35.20 MiB` on Qwen2.5-3B (`2,217.09` to `2,181.89 MiB`). On `--ctx 32768`, default GPU-only context grew from `25,056` to `26,976` tokens (`+1,920` tokens).
+- In 4-user shared drafting, `nvidia-smi` reports `SW_POWER_CAP (0x4)` at 103 to 110 W and shifts GDDR7 from `P2 (11,001 MHz)` to `P4 (9,001 MHz)` while holding SM clocks near 2,632 to 2,700 MHz.
 - `18/20` parity on 4-user `summary` stems from `PagedGqaSplit::launch` using 5 splits for 1 active user and 1 split for 4 active users on a near-tie logit. Identical 4-user concurrent runs are `4/4` deterministic.
 
 ## Version 0.2.0 against 0.1.0
@@ -97,68 +83,77 @@ The three programs took turns on 24 December with the same prompts. In the rows 
 
 | | `0.1.0` | `0.2.0` | `0.2.1` | `llama.cpp` |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen2.5-3B, 1 user | 160.2 tok/s | **164.5 tok/s** | not run | 145.3 tok/s |
-| 4 users | **598.1 tok/s** | **597.8 tok/s** | not run | 492.3 tok/s |
-| 8 users | **1,153.9 tok/s** | **1,147.9 tok/s** | not run | 905.8 tok/s |
-| New prompt of 6,000 characters, first token | **301 ms** | **303 ms** | not run | 379 ms |
-| 8 users, shared text, first token of the last one | 1,468 ms | **499 ms** | not run | 604 ms |
-| Qwen3-8B, 1 user | **69.1 tok/s** | **69.9 tok/s** | not run | 63.7 tok/s |
-| 4 users | **270.7 tok/s** | **275.0 tok/s** | not run | 243.2 tok/s |
-| New prompt of 6,000 characters, first token | **740 ms** | **739 ms** | not run | 897 ms |
-| 4 users, shared text, first token of the last one | 3,155 ms | **1,165 ms** | not run | 1,381 ms |
-| Qwen3-8B started with 32,768, 1 user | 35.7 tok/s | **69.5 tok/s** | not run | 62.3 tok/s |
-| 4 users | 109.7 tok/s | **268.1 tok/s** | not run | 227.8 tok/s |
-| New prompt of 6,000 characters, first token | 775 ms | **736 ms** | not run | 909 ms |
-| 4 users, shared text, first token of the last one | 5,844 ms | **1,172 ms** | not run | 1,406 ms |
+| Qwen2.5-3B, 1 user | 160.2 tok/s | 164.5 tok/s | **169.2 tok/s** | 145.3 tok/s |
+| 4 users | **598.1 tok/s** | **597.8 tok/s** | 570.1 tok/s | 492.3 tok/s |
+| 8 users | **1,153.9 tok/s** | **1,147.9 tok/s** | 1,096.7 tok/s | 905.8 tok/s |
+| New prompt of 6,000 characters, first token | **301 ms** | **303 ms** | 313 ms | 379 ms |
+| 8 users, shared text, first token of the last one | 1,468 ms | 499 ms | **485 ms** | 604 ms |
+| Qwen3-8B, 1 user | 69.1 tok/s | **69.9 tok/s** | 67.6 tok/s | 63.7 tok/s |
+| 4 users | 270.7 tok/s | **275.0 tok/s** | 248.7 tok/s | 243.2 tok/s |
+| New prompt of 6,000 characters, first token | 740 ms | 739 ms | **736 ms** | 897 ms |
+| 4 users, shared text, first token of the last one | 3,155 ms | **1,165 ms** | 1,189 ms | 1,381 ms |
+| Qwen3-8B started with 32,768, 1 user | 35.7 tok/s | **69.5 tok/s** | 67.1 tok/s | 62.3 tok/s |
+| 4 users | 109.7 tok/s | **268.1 tok/s** | 248.9 tok/s | 227.8 tok/s |
+| New prompt of 6,000 characters, first token | 775 ms | **736 ms** | 757 ms | 909 ms |
+| 4 users, shared text, first token of the last one | 5,844 ms | 1,172 ms | **1,170 ms** | 1,406 ms |
 
 - *Shared text* means that all users send the same text of 9,000 characters, about 2,100 tokens, with a question of their own.
-- *Started with 32,768* means `--ctx 32768`. 0.1.0 moves six layers to the CPU. 0.2.0 holds 25,056 tokens and keeps all layers on the GPU. llama.cpp holds all 32,768 and was told to keep all layers on the GPU, with an 8-bit KV cache.
+- *Started with 32,768* means `--ctx 32768`. 0.1.0 moves six layers to the CPU. 0.2.0 holds 25,056 tokens and 0.2.1 holds 26,976 tokens with all layers on the GPU. llama.cpp holds all 32,768 and was told to keep all layers on the GPU, with an 8-bit KV cache.
+- The `0.2.1` column was measured on 25 December (`n=3`, `n=2` for 32,768 context) in its own paired session. In that same session `llama.cpp` scored `140.2 / 452.7 / 834.2 tok/s` and `393 / 604 ms` on Qwen2.5-3B, `62.5 / 223.1 tok/s` and `927 / 1,371 ms` on Qwen3-8B, and `60.9 / 219.8 tok/s` and `923 / 1,415 ms` on 32,768 context.
 
 ### With a drafter, one to four users
 
-Qwen3-8B with its drafter, tokens per second for all users together. The GPU was warm, and the clocks were recorded. Each program ran on two servers. Thinking was off (`/no_think`), including on reasoning texts. The tables show averages. Values within 2% of the best are bold.
+Qwen3-8B with its drafter, tokens per second for all users together. The GPU was warm, and the clocks were recorded. Each program ran on two servers. Thinking was off (`/no_think`), including on reasoning texts. The tables show averages. Values within 2% of the best are bold. Version `0.2.1` ran on 25 December in its own paired session (`n=2`, `0.0%` slow, `0` errors), and the paired 25 December `llama.cpp` averages appear below each table.
 
 **One user,** six texts per task, answers of up to 320 tokens
 
 | | Chat | Reasoning | Code | Edit | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| TANDEM 0.1.0 | 135 | 339 | **247** | **457** | **168** |
-| TANDEM 0.2.0 | **138** | **347** | **246** | **449** | **169** |
-| TANDEM 0.2.1 (see [Version 0.2.1](#version-021)) | not run | not run | not run | not run | not run |
-| llama.cpp, up to 15 drafted tokens | 113 | 295 | 206 | 348 | 148 |
-| llama.cpp, up to 7 drafted tokens | 121 | 244 | 203 | 287 | 158 |
+| TANDEM 0.1.0 | 135 | 339 | **247** | 457 | 168 |
+| TANDEM 0.2.0 | **138** | 347 | **246** | 449 | **169** |
+| TANDEM 0.2.1 | **137** | **353** | **243** | **471** | **172** |
+| llama.cpp, up to 15 drafted tokens (24 Dec) | 113 | 295 | 206 | 348 | 148 |
+| llama.cpp, up to 7 drafted tokens (24 Dec) | 121 | 244 | 203 | 287 | 158 |
+
+Paired 25 December `llama.cpp` averages for one user were `108 / 273 / 192 / 339 / 140` at limit 15 and `119 / 234 / 188 / 261 / 144` at limit 7.
 
 **Two users,** the same six texts in three pairs, answers of up to 256 tokens
 
 | | Chat | Reasoning | Code | Edit | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | TANDEM 0.1.0 | 162 | 359 | 251 | 373 | 168 |
-| TANDEM 0.2.0 | **196** | **470** | **350** | **433** | **206** |
-| TANDEM 0.2.1 | not run | not run | not run | not run | not run |
-| llama.cpp, up to 15 drafted tokens | 135 | 338 | 240 | 349 | 151 |
-| llama.cpp, up to 7 drafted tokens | **196** | 399 | 317 | 337 | 193 |
+| TANDEM 0.2.0 | 196 | 470 | 350 | 433 | 206 |
+| TANDEM 0.2.1 | **235** | **520** | **374** | **577** | **264** |
+| llama.cpp, up to 15 drafted tokens (24 Dec) | 135 | 338 | 240 | 349 | 151 |
+| llama.cpp, up to 7 drafted tokens (24 Dec) | 196 | 399 | 317 | 337 | 193 |
+
+Paired 25 December `llama.cpp` averages for two users at limit 7 were `184 / 380 / 292 / 347 / 194`.
 
 **Two users who send the same text**
 
 | | Chat | Reasoning | Code | Edit | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | TANDEM 0.1.0 | 159 | 399 | 277 | 312 | 180 |
-| TANDEM 0.2.0 | **222** | **510** | **393** | **364** | 205 |
-| TANDEM 0.2.1 | not run | not run | not run | not run | not run |
-| llama.cpp, up to 15 drafted tokens | 136 | 375 | 283 | 287 | 178 |
-| llama.cpp, up to 7 drafted tokens | 183 | 414 | 363 | 342 | **243** |
+| TANDEM 0.2.0 | 222 | 510 | 393 | 364 | 205 |
+| TANDEM 0.2.1 | **240** | **566** | **432** | **650** | 265 |
+| llama.cpp, up to 15 drafted tokens (24 Dec) | 136 | 375 | 283 | 287 | 178 |
+| llama.cpp, up to 7 drafted tokens (24 Dec) | 183 | 414 | 363 | 342 | 243 |
+
+Paired 25 December `llama.cpp` averages for two users sending the same text at limit 7 were `195 / 416 / 332 / 508 / 273`, so `llama.cpp` leads `0.2.1` on summary here (`273` against `265`).
 
 **Four users who send the same text**
 
 | | Chat | Reasoning | Code | Edit | Summary |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| TANDEM 0.1.0 | 240 | 495 | 371 | **421** | 195 |
+| TANDEM 0.1.0 | 240 | 495 | 371 | 421 | 195 |
 | TANDEM 0.2.0 | 239 | 496 | 378 | 387 | 205 |
-| TANDEM 0.2.1 (see [Version 0.2.1](#version-021)) | not run | not run | not run | not run | not run |
-| llama.cpp, up to 15 drafted tokens | 176 | 500 | 379 | 269 | 202 |
-| llama.cpp, up to 7 drafted tokens | **258** | **544** | **478** | 340 | **232** |
+| TANDEM 0.2.1 | **398** | **720** | **632** | **808** | **382** |
+| llama.cpp, up to 15 drafted tokens (24 Dec) | 176 | 500 | 379 | 269 | 202 |
+| llama.cpp, up to 7 drafted tokens (24 Dec) | 258 | 544 | 478 | 340 | 232 |
 
-With two different texts TANDEM 0.2.0 is 7 to 24% faster than llama.cpp in reasoning, code, edits and summaries, and the two are level in chat. With four users TANDEM 0.2.0 is 14% faster than llama.cpp in edits and 7 to 21% slower in chat, reasoning, code and summaries. In the 0.2.0 runs above, TANDEM ran its drafter for one user after another. Version 0.2.1 adds shared drafter passes for up to eight users (`src/speculative/together.rs`) and prompt-chunk draft room (`src/scheduler/batcher/draft_room.rs`), and leads `llama.cpp` on all five 4-user tasks with distinct texts in [Version 0.2.1](#version-021). In edits for four users 0.2.0 is 8% slower than 0.1.0.
+Paired 25 December `llama.cpp` averages for four users sending the same text at limit 7 were `225 / 511 / 406 / 639 / 331`.
+
+In the 0.2.0 runs above, TANDEM ran its drafter for one user after another. Version 0.2.1 adds shared drafter passes for up to eight users (`src/speculative/together.rs`) and prompt-chunk draft room (`src/scheduler/batcher/draft_room.rs`), and leads `llama.cpp` on all five 4-user tasks with distinct texts in [Version 0.2.1](#version-021) as well as every 2-user and 4-user shared-text row except 2-user same-text summary. In edits for four users 0.2.0 is 8% slower than 0.1.0.
 
 The two rounds can differ. For two users who send the same chat text, llama.cpp with the limit of 7 got 220 and 146 tokens per second, and TANDEM 0.2.0 got 224 and 220. For two users with different texts, TANDEM's summaries were 14% faster in one round and level in the other, 216 against 189 and 196 against 198.
 
@@ -170,11 +165,11 @@ The two rounds can differ. For two users who send the same chat text, llama.cpp 
 
 | | `0.1.0` | `0.2.0` | `0.2.1` | `llama.cpp` |
 | --- | ---: | ---: | ---: | ---: |
-| 1 user | **48.7 tok/s** | **48.5 tok/s** | not run | 44.7 tok/s |
-| 8 users | 260.3 tok/s | **290.0 tok/s** | not run | 223.0 tok/s |
-| 8 users, median first token | **125 ms** | 130 ms | not run | 159 ms |
+| 1 user | **48.7 tok/s** | **48.5 tok/s** | 44.7 tok/s | 44.7 tok/s |
+| 8 users | 260.3 tok/s | **290.0 tok/s** | 284.0 tok/s | 223.0 tok/s |
+| 8 users, median first token | **125 ms** | 130 ms | 191 ms | 159 ms |
 
-The CPU part of a pass became faster, which helps when several users are active. llama.cpp ran with the same split and 16 threads.
+The CPU part of a pass became faster, which helps when several users are active. llama.cpp ran with the same split and 16 threads. In the paired 25 December session (`n=3`), `llama.cpp` scored `42.3 tok/s`, `214.9 tok/s`, and `179 ms` median first token.
 
 ## One user
 
@@ -256,7 +251,7 @@ On a warm GPU the lead for one user was then only 2 to 12% in the tests of both 
 
 | Program | Run 1 | Run 2 | Run 3 | Middle | Median first token |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| TANDEM 0.2.1 (see [Version 0.2.1](#version-021)) | not run | not run | not run | not run | not run |
+| TANDEM 0.2.1 | 1,856 | 1,963 | 1,954 | **1,954** | 59 ms |
 | TANDEM 0.2.0 | 1,895 | 1,916 | 1,900 | 1,900 | 54 ms |
 | TANDEM 0.1.0 | 1,907 | 1,894 | 1,922 | 1,907 | 56 ms |
 | llama.cpp | 1,334 | 1,312 | 1,312 | 1,312 | 67 ms |
@@ -406,16 +401,18 @@ Start times vary. In earlier tests, when the file was not cached, other runs too
 
 ### Qwen3-8B with a context of 32,768 tokens
 
-The test ran without drafting. TANDEM leaves 512 MiB of GPU memory free by default, and the weights with a full KV cache do not fit in the rest. By default it now shortens the context to 25,056 tokens and keeps every layer on the GPU. With `--full-context` it keeps all 32,768 tokens and moves layers to the CPU. **That is TANDEM's largest loss.** llama.cpp holds all 32,768 tokens on the GPU if you tell it to. In its default row it ran without `-ngl` and chose the number of layers itself.
+The test ran without drafting. TANDEM leaves 512 MiB of GPU memory free by default, and the weights with a full KV cache do not fit in the rest. By default it shortens the context to 26,976 tokens (25,056 in 0.2.0) and keeps every layer on the GPU. With `--full-context` it keeps all 32,768 tokens and moves layers to the CPU. **That is TANDEM's largest loss.** llama.cpp holds all 32,768 tokens on the GPU if you tell it to. In its default row it ran without `-ngl` and chose the number of layers itself.
 
 | | Context held | One user, tok/s | First token of a 1,347-token prompt | Four users, tok/s | GPU memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| TANDEM, default | 25,056 | **65.6** | **545 ms** | **250.1** | 5,148 MiB |
-| TANDEM, `--full-context` | 32,768 | 34.8 | 607 ms | 111.7 | 4,880 MiB |
-| llama.cpp, all layers on the GPU, 8-bit KV cache | 32,768 | 61.5 | 670 ms | 220.8 | 7,212 MiB |
+| TANDEM 0.2.1, default | 26,976 | **67.1** | **529 ms** | **248.9** | 5,702 MiB |
+| TANDEM 0.2.1, `--full-context` | 32,768 | 44.3 | 1,249 ms | 154.8 | 5,072 MiB |
+| TANDEM 0.2.0, default | 25,056 | 65.6 | 545 ms | 250.1 | 5,148 MiB |
+| TANDEM 0.2.0, `--full-context` | 32,768 | 34.8 | 607 ms | 111.7 | 4,880 MiB |
+| llama.cpp, all layers on the GPU, 8-bit KV cache | 32,768 | 60.9 | 676 ms | 219.8 | 7,593 MiB |
 | llama.cpp, default (23 December) | 32,768 | 18.7 | 1,170 ms | 68.9 | 6,104 MiB |
 
-TANDEM uses little GPU memory here because its KV cache [grows with the chats](ARCHITECTURE.md#the-kv-cache), and these chats are short. It would use more with long ones.
+TANDEM uses little GPU memory here because its KV cache [grows with the chats](ARCHITECTURE.md#the-kv-cache), and these chats are short. It would use more with long ones. The `llama.cpp` GPU row is the paired 25 December result (`61.5`, `670 ms`, `220.8`, `7,212 MiB` on 24 December).
 
 ### Qwen3-8B with a context of 24,576 tokens
 
@@ -443,7 +440,7 @@ With 20 layers on the GPU, a pass with 512 prompt tokens takes 120 ms when the o
 
 ## Accuracy
 
-This table is from *0.1.0*. The [8-bit KV cache](#the-8-bit-kv-cache-in-020) is more exact in 0.2.0.
+This table is from *0.1.0*. The [8-bit KV cache](#the-8-bit-kv-cache) is more exact in 0.2.0 and 0.2.1.
 
 KL divergence says how far the next-token probabilities are from a reference. 0 means identical. The table shows the mean over 1,020 tokens. The reference for Qwen2.5-0.5B is its full-precision weights. For the others it is llama.cpp on the GPU.
 
@@ -459,16 +456,16 @@ KL divergence says how far the next-token probabilities are from a reference. 0 
 - On 30 graded questions with Qwen2.5-3B, both engines get 28 right and miss the same two.
 - The tokenizer gives the same ids as `llama-tokenize` on every text tried: 54 texts for Qwen, 852 for MiniCPM5.
 
-### The 8-bit KV cache in 0.2.0
+### The 8-bit KV cache
 
-TANDEM now rotates keys and queries [before it rounds them](ARCHITECTURE.md#the-kv-cache), as llama.cpp does. Here each program is compared with its own 16-bit cache, over 2,044 tokens from four texts. Lower is better.
+TANDEM rotates keys and queries [before it rounds them](ARCHITECTURE.md#the-kv-cache), as llama.cpp does. Here each program is compared with its own 16-bit cache, over 2,044 tokens in 0.2.0 and 2,040 tokens (`chunks=8`, `step=32`) in 0.2.1. Lower is better.
 
 | Model | TANDEM `0.1.0` | TANDEM `0.2.0` | TANDEM `0.2.1` | `llama.cpp` |
 | --- | ---: | ---: | ---: | ---: |
-| Qwen2.5-3B | 0.0015 | **0.0011** | not run | **0.0011** |
-| Qwen3-8B | 0.0028 | **0.0007** | not run | **0.0007** |
+| Qwen2.5-3B | 0.0015 | **0.0011** | **0.0011** | **0.0011** |
+| Qwen3-8B | 0.0028 | **0.0007** | **0.0007** | **0.0007** |
 
-Rounding alone gives about 0.0006 on Qwen3-8B, so the 8-bit cache adds almost nothing there. In 0.2.0 the most likely token is the same as with the 16-bit cache in 98.0% and 98.1% of the cases, and in 98.4% and 98.7% with llama.cpp.
+In 0.2.1, mean KL divergence is `0.001125` on Qwen2.5-3B (`97.8%` same top token) and `0.000677` on Qwen3-8B (`98.4%` same top token). Rounding alone gives about 0.0006 on Qwen3-8B, so the 8-bit cache adds almost nothing there. In 0.2.0 the most likely token matched the 16-bit cache in 98.0% and 98.1% of the cases, and in 98.4% and 98.7% with llama.cpp.
 
 ## After idle time
 
@@ -504,7 +501,7 @@ Without drafting, TANDEM writes 111 tokens per second on Qwen2.5-3B after 15 idl
 ## What was not measured
 
 - Any other computer, GPU or driver.
-- Version `0.2.1` on 2-user and 8-user shared drafter runs, split models, long contexts above 8,192 tokens, and waiting-time runs from 24 December.
+- Version `0.2.1` on 8-user shared drafter runs.
 - Equal-cache comparisons for drafter KV persistence (`prefix_store`) on multi-turn chats.
 - Running on battery or under explicit power-limit sweeps.
 - Version `0.2.0` and `0.2.1` at temperature 0.7, after idle time, in chats with several turns and with prompts over 2,500 tokens.

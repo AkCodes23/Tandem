@@ -179,7 +179,7 @@ def query_nvidia_smi(nvidia_smi_path: str) -> GpuClockSample | None:
 
 
 class GpuClockSampler:
-    """Background 250 ms nvidia-smi sampler that never fails the benchmark."""
+    """Background nvidia-smi sampler using one persistent -lms stream."""
 
     def __init__(
         self,
@@ -188,16 +188,19 @@ class GpuClockSampler:
         interval_ms: int = GPU_CLOCK_SAMPLE_INTERVAL_MS,
         min_mem_mhz: float | None = None,
         which_fn: Callable[[str], str | None] = shutil.which,
-        poll_fn: Callable[[str], GpuClockSample | None] = query_nvidia_smi,
+        poll_fn: Callable[[str], GpuClockSample | None] | None = None,
+        popen_fn: Callable[..., subprocess.Popen] = subprocess.Popen,
     ) -> None:
         self._enabled = enabled
         self._interval_ms = max(50, interval_ms)
         self._min_mem_mhz = min_mem_mhz
         self._which_fn = which_fn
         self._poll_fn = poll_fn
+        self._popen_fn = popen_fn
         self._samples: list[GpuClockSample] = []
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         self._unavailable_reason: str | None = None
         self._nvidia_smi_path: str | None = None
@@ -211,11 +214,43 @@ class GpuClockSampler:
             self._unavailable_reason = "nvidia-smi not found"
             return
         self._nvidia_smi_path = path
-        self._thread = threading.Thread(target=self._run, name="gpu-clock-sampler", daemon=True)
+        if self._poll_fn is None:
+            try:
+                self._proc = self._popen_fn(
+                    [
+                        path,
+                        f"--query-gpu={NVIDIA_SMI_QUERY}",
+                        "--format=csv,noheader,nounits",
+                        "-lms",
+                        str(self._interval_ms),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+            except OSError as exc:
+                self._unavailable_reason = f"nvidia-smi start failed: {exc}"
+                return
+            self._thread = threading.Thread(target=self._run_stream, name="gpu-clock-sampler", daemon=True)
+        else:
+            self._thread = threading.Thread(target=self._run, name="gpu-clock-sampler", daemon=True)
         self._thread.start()
+
+    def _run_stream(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        for line in proc.stdout:
+            if self._stop_event.is_set():
+                break
+            sample = parse_nvidia_smi_line(line)
+            if sample is not None:
+                with self._lock:
+                    self._samples.append(sample)
 
     def _run(self) -> None:
         assert self._nvidia_smi_path is not None
+        assert self._poll_fn is not None
         interval_s = self._interval_ms / 1000.0
         while not self._stop_event.is_set():
             sample = self._poll_fn(self._nvidia_smi_path)
@@ -226,6 +261,18 @@ class GpuClockSampler:
 
     def stop(self) -> dict:
         self._stop_event.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            self._proc = None
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None

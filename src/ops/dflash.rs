@@ -63,7 +63,9 @@ pub struct DflashOps {
     begin: CudaFunction,
     capture: CudaFunction,
     conv_acts: CudaFunction,
+    conv_acts_pow2: CudaFunction,
     conv_add: CudaFunction,
+    conv_add_pow2: CudaFunction,
     candidates: CudaFunction,
     walk: CudaFunction,
     _module: CudaModule,
@@ -84,7 +86,9 @@ impl DflashOps {
             begin: module.function("dflash_begin")?,
             capture: module.function("dflash_capture")?,
             conv_acts: module.function("dflash_conv_acts")?,
+            conv_acts_pow2: module.function("dflash_conv_acts_pow2")?,
             conv_add: module.function("dflash_conv_add")?,
+            conv_add_pow2: module.function("dflash_conv_add_pow2")?,
             candidates: module.function("dflash_candidates")?,
             walk: module.function("dflash_walk")?,
             _module: module,
@@ -167,14 +171,24 @@ impl DflashOps {
     pub fn conv_acts(&self, stream: &CudaStream, conv: &BlockConv, out_acts: DevicePtr) -> Result<()> {
         const CONTEXT: &str = "DflashOps::conv_acts";
         let cfg = act_blocks_launch(CONTEXT, conv.rows, conv.cols)?;
-        launch_conv(CONTEXT, &self.conv_acts, stream, conv, out_acts, cfg)
+        let kernel = if conv.block.is_power_of_two() && conv.group.is_power_of_two() {
+            &self.conv_acts_pow2
+        } else {
+            &self.conv_acts
+        };
+        launch_conv(CONTEXT, kernel, stream, conv, out_acts, cfg)
     }
 
     pub fn conv_add(&self, stream: &CudaStream, conv: &BlockConv, x: DevicePtr) -> Result<()> {
         const CONTEXT: &str = "DflashOps::conv_add";
         ensure_positive_u32(CONTEXT, "rows", conv.rows)?;
         let cfg = with_rows(LaunchConfig::linear_1d(conv.cols as usize, CONV_THREADS as u32)?, conv.rows);
-        launch_conv(CONTEXT, &self.conv_add, stream, conv, x, cfg)
+        let kernel = if conv.block.is_power_of_two() && conv.group.is_power_of_two() {
+            &self.conv_add_pow2
+        } else {
+            &self.conv_add
+        };
+        launch_conv(CONTEXT, kernel, stream, conv, x, cfg)
     }
 
     pub fn candidates(

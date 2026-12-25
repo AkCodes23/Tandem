@@ -154,19 +154,14 @@
    "top": 80,
    "rows": [
     [
-     "24,576",
-     65.7,
-     61.9
-    ],
-    [
-     "32,768",
-     65.6,
-     61.5
+     "26,976 kept",
+     67.1,
+     60.9
     ],
     [
      "32,768 kept whole",
-     34.8,
-     61.5
+     44.2,
+     60.8
     ]
    ]
   },
@@ -175,19 +170,14 @@
    "top": 270,
    "rows": [
     [
-     "24,576",
-     248.4,
-     221.3
-    ],
-    [
-     "32,768",
-     250.1,
-     220.8
+     "26,976 kept",
+     248.9,
+     219.8
     ],
     [
      "32,768 kept whole",
-     111.7,
-     220.8
+     154.8,
+     220.1
     ]
    ]
   }
@@ -325,35 +315,35 @@
      "Chat",
      142.7,
      140.4,
-     null,
+     141.19,
      113.3
     ],
     [
      "Reasoning",
      360.1,
      359.0,
-     null,
+     354.11,
      268.2
     ],
     [
      "Code",
      312.3,
      311.4,
-     null,
+     268.6,
      244.9
     ],
     [
      "Edit",
      392.9,
      400.2,
-     null,
+     531.63,
      466.1
     ],
     [
      "Summary",
      163.1,
      162.7,
-     null,
+     160.08,
      143.6
     ]
    ]
@@ -366,35 +356,35 @@
      "Chat",
      161.68,
      196.401,
-     null,
+     235.11,
      195.895
     ],
     [
      "Reasoning",
      358.558,
      469.963,
-     null,
+     519.56,
      399.01
     ],
     [
      "Code",
      250.763,
      349.516,
-     null,
+     373.99,
      317.1
     ],
     [
      "Edit",
      372.947,
      433.456,
-     null,
+     577.26,
      348.515
     ],
     [
      "Summary",
      167.733,
      206.313,
-     null,
+     263.86,
      193.483
     ]
    ],
@@ -429,35 +419,35 @@
      "Chat",
      240.062,
      238.825,
-     null,
+     397.9,
      258.117
     ],
     [
      "Reasoning",
      495.022,
      496.067,
-     null,
+     720.28,
      543.741
     ],
     [
      "Code",
      371.302,
      378.036,
-     null,
+     631.83,
      478.495
     ],
     [
      "Edit",
      420.689,
      387.395,
-     null,
+     808.08,
      340.496
     ],
     [
      "Summary",
      194.515,
      204.746,
-     null,
+     381.73,
      232.018
     ]
    ],
@@ -492,21 +482,21 @@
      "1 user",
      160.2,
      164.5,
-     null,
+     169.18,
      145.3
     ],
     [
      "4 users",
      598.1,
      597.8,
-     null,
+     570.14,
      492.3
     ],
     [
      "8 users",
      1153.9,
      1147.9,
-     null,
+     1096.74,
      905.8
     ]
    ]
@@ -519,14 +509,14 @@
      "1 user",
      69.1,
      69.9,
-     null,
+     67.56,
      63.7
     ],
     [
      "4 users",
      270.7,
      275.0,
-     null,
+     248.71,
      243.2
     ]
    ]
@@ -539,14 +529,14 @@
      "1 user",
      48.7,
      48.5,
-     null,
+     44.66,
      44.7
     ],
     [
      "8 users",
      260.3,
      290.0,
-     null,
+     283.95,
      223.0
     ]
    ]
@@ -560,14 +550,14 @@
      "8 users, 3B",
      1467.5,
      499.1,
-     null,
+     484.91,
      603.6
     ],
     [
      "4 users, 8B",
      3155.2,
      1164.6,
-     null,
+     1189.26,
      1380.7
     ]
    ]
@@ -580,14 +570,14 @@
      "1 user",
      35.7,
      69.47,
-     null,
+     67.1,
      62.3
     ],
     [
      "4 users",
      109.7,
      268.1,
-     null,
+     248.9,
      227.8
     ]
    ]
@@ -601,14 +591,14 @@
      "Qwen2.5-3B",
      301,
      303,
-     null,
+     312.68,
      379
     ],
     [
      "Qwen3-8B",
      740,
      739,
-     null,
+     736.4,
      897
     ]
    ]
@@ -621,14 +611,14 @@
      "1 user",
      null,
      34.8,
-     null,
+     44.25,
      61.5
     ],
     [
      "4 users",
      null,
      111.7,
-     null,
+     154.8,
      220.8
     ]
    ]
@@ -641,35 +631,35 @@
      "Chat",
      134.984,
      138.438,
-     null,
+     136.82,
      120.889
     ],
     [
      "Reasoning",
      338.519,
      346.618,
-     null,
+     353.14,
      295.346
     ],
     [
      "Code",
      246.696,
      246.473,
-     null,
+     242.73,
      205.799
     ],
     [
      "Edit",
      456.566,
      448.821,
-     null,
+     471.22,
      348.073
     ],
     [
      "Summary",
      168.17,
      169.045,
-     null,
+     172.39,
      158.318
     ]
    ],
@@ -704,35 +694,35 @@
      "Chat",
      159.453,
      221.793,
-     null,
+     240.45,
      183.068
     ],
     [
      "Reasoning",
      399.318,
      510.157,
-     null,
+     565.57,
      413.656
     ],
     [
      "Code",
      277.222,
      392.827,
-     null,
+     431.74,
      362.855
     ],
     [
      "Edit",
      311.876,
      364.127,
-     null,
+     650.33,
      342.076
     ],
     [
      "Summary",
      179.751,
      205.127,
-     null,
+     265.26,
      243.175
     ]
    ],
@@ -760,138 +750,138 @@
    ]
   },
   "v021_8b_1u": {
-   "title": "One user, Qwen3-8B with a drafter (25 December 2026)",
+   "title": "One user, Qwen3-8B with a drafter (0.2.1 final)",
    "better": "higher",
    "rows": [
     [
      "Chat",
      null,
      137.18,
-     137.51,
-     107.21
+     137.82,
+     105.75
     ],
     [
      "Reasoning",
      null,
      349.53,
-     351.61,
-     276.4
+     353.35,
+     271.08
     ],
     [
      "Code",
      null,
      213.33,
-     214.04,
-     165.42
+     215.24,
+     162.04
     ],
     [
      "Edit",
      null,
      464.93,
-     498.32,
-     338.84
+     483.76,
+     324.35
     ],
     [
      "Summary",
      null,
      181.56,
-     180.6,
-     146.42
+     179.73,
+     139.85
     ]
    ]
   },
   "v021_8b_4u": {
-   "title": "Four distinct users, Qwen3-8B with a drafter (25 December 2026)",
+   "title": "Four distinct users, Qwen3-8B with a drafter (0.2.1 final)",
    "better": "higher",
    "rows": [
     [
      "Chat",
      null,
      236.01,
-     350.8,
-     237.13
+     337.62,
+     212.92
     ],
     [
      "Reasoning",
      null,
      357.27,
-     509.71,
-     385.32
+     516.63,
+     364.9
     ],
     [
      "Code",
      null,
      283.31,
-     419.44,
-     315.42
+     423.16,
+     288.5
     ],
     [
      "Edit",
      null,
      257.58,
-     291.55,
-     243.31
+     285.55,
+     224.48
     ],
     [
      "Summary",
      null,
      158.73,
-     185.62,
-     158.45
+     181.39,
+     142.31
     ]
    ]
   },
   "v021_3b_16u": {
-   "title": "Sixteen users, Qwen2.5-3B without drafting (25 December 2026)",
+   "title": "Sixteen users, Qwen2.5-3B without drafting (0.2.1 final)",
    "better": "higher",
    "rows": [
     [
      "16 users, 3B plain",
      null,
      1898.66,
-     1891.91,
-     1260.92
+     1877.03,
+     1244.01
     ]
    ]
   },
   "v021_tuned": {
-   "title": "Final tuned 0.2.1 headline values",
+   "title": "Final unified 0.2.1 headline values",
    "better": "higher",
    "rows": [
     [
      "Code, 8B, 4 users",
      null,
      283.31,
-     432.63,
-     315.42
+     423.16,
+     288.5
     ],
     [
      "Chat, 8B, 4 users",
      null,
      236.01,
-     357.13,
-     237.13
+     337.62,
+     212.92
     ],
     [
      "Edit, 8B, 1 user",
      null,
      464.93,
-     516.33,
-     338.84
+     483.76,
+     324.35
     ],
     [
      "16 users, 3B plain",
      null,
      1898.66,
-     1908.45,
-     1260.92
+     1877.03,
+     1244.01
     ]
    ]
   }
  },
  "overview": [
   {
-   "title": "One user, Qwen3-8B with a drafter (0.2.1, 25 Dec)",
+   "title": "One user, Qwen3-8B with a drafter (0.2.1)",
    "unit": "tokens per second, more is better",
    "rows": [
     [
@@ -922,7 +912,7 @@
    ]
   },
   {
-   "title": "Four distinct users, Qwen3-8B with a drafter (0.2.1, 25 Dec)",
+   "title": "Four distinct users, Qwen3-8B with a drafter (0.2.1)",
    "unit": "tokens per second, more is better",
    "rows": [
     [
@@ -953,7 +943,7 @@
    ]
   },
   {
-   "title": "Without a drafter (0.2.1 for 16 users on 3B, 0.2.0 for earlier rows)",
+   "title": "Without a drafter (0.2.1)",
    "unit": "tokens per second, more is better",
    "rows": [
     [
@@ -994,7 +984,7 @@
    ]
   },
   {
-   "title": "Waiting time (0.2.0)",
+   "title": "Waiting time (0.2.1)",
    "unit": "milliseconds, less is better",
    "rows": [
     [
@@ -1020,16 +1010,16 @@
    ]
   },
   {
-   "title": "Long context of 32,768 tokens, 8B (0.2.0)",
+   "title": "Long context of 32,768 tokens, 8B (0.2.1)",
    "unit": "tokens per second, more is better",
    "rows": [
     [
-     "1 user, 0.2.0 keeps 25,000 tokens",
+     "1 user, 0.2.1 keeps 26,976 tokens",
      "started_32k",
      0
     ],
     [
-     "4 users, 0.2.0 keeps 25,000 tokens",
+     "4 users, 0.2.1 keeps 26,976 tokens",
      "started_32k",
      1
     ],

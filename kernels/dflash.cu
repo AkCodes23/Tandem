@@ -61,6 +61,7 @@ extern "C" __global__ void dflash_capture(
     tandem_store_act_block(out, value, at.row, at.block + slot * (cols >> 5u), slots * cols);
 }
 
+template <bool POW2>
 struct BlockConv {
     const float* hidden;
     const float* dynamic;
@@ -72,20 +73,23 @@ struct BlockConv {
     unsigned int side;
 
     TANDEM_DEVICE_INLINE float at(unsigned int row, unsigned int col) const {
-        const unsigned int groups = cols / group;
+        const unsigned int grp_shift = POW2 ? (__ffs(group) - 1u) : 0u;
+        const unsigned int groups = POW2 ? (cols >> grp_shift) : (cols / group);
+        const unsigned int col_group = POW2 ? (col >> grp_shift) : (col / group);
         const float* row_dynamic = dynamic + static_cast<u64>(row) * 2u * taps * groups;
-        const unsigned int step = row % block;
+        const unsigned int step = POW2 ? (row & (block - 1u)) : (row % block);
         float sum = 0.0f;
         for (unsigned int tap = 0; tap < taps && tap <= step; ++tap) {
             const unsigned int index = side * taps + tap;
-            const float weight = row_dynamic[index * groups + col / group] + base[index * cols + col];
+            const float weight = row_dynamic[index * groups + col_group] + base[index * cols + col];
             sum += weight * hidden[static_cast<u64>(row - tap) * cols + col];
         }
         return sum;
     }
 };
 
-extern "C" __global__ void dflash_conv_acts(
+template <bool POW2>
+TANDEM_DEVICE_INLINE void run_dflash_conv_acts(
     const float* __restrict__ hidden, const float* __restrict__ dynamic, const float* __restrict__ base,
     void* __restrict__ out, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group,
     unsigned int block
@@ -94,12 +98,13 @@ extern "C" __global__ void dflash_conv_acts(
     if (at.row >= rows) {
         return;
     }
-    const BlockConv conv{hidden, dynamic, base, cols, taps, group, block, 0u};
+    const BlockConv<POW2> conv{hidden, dynamic, base, cols, taps, group, block, 0u};
     const unsigned int col = at.block * 32u + (threadIdx.x & 31u);
     tandem_store_act_block(out, conv.at(at.row, col), at.row, at.block, cols);
 }
 
-extern "C" __global__ void dflash_conv_add(
+template <bool POW2>
+TANDEM_DEVICE_INLINE void run_dflash_conv_add(
     const float* __restrict__ hidden, const float* __restrict__ dynamic, const float* __restrict__ base,
     float* __restrict__ x, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group,
     unsigned int block
@@ -107,9 +112,41 @@ extern "C" __global__ void dflash_conv_add(
     const unsigned int row = blockIdx.y;
     const unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < rows && col < cols) {
-        const BlockConv conv{hidden, dynamic, base, cols, taps, group, block, 1u};
+        const BlockConv<POW2> conv{hidden, dynamic, base, cols, taps, group, block, 1u};
         x[static_cast<u64>(row) * cols + col] += conv.at(row, col);
     }
+}
+
+extern "C" __global__ void dflash_conv_acts(
+    const float* __restrict__ hidden, const float* __restrict__ dynamic, const float* __restrict__ base,
+    void* __restrict__ out, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group,
+    unsigned int block
+) {
+    run_dflash_conv_acts<false>(hidden, dynamic, base, out, rows, cols, taps, group, block);
+}
+
+extern "C" __global__ void dflash_conv_acts_pow2(
+    const float* __restrict__ hidden, const float* __restrict__ dynamic, const float* __restrict__ base,
+    void* __restrict__ out, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group,
+    unsigned int block
+) {
+    run_dflash_conv_acts<true>(hidden, dynamic, base, out, rows, cols, taps, group, block);
+}
+
+extern "C" __global__ void dflash_conv_add(
+    const float* __restrict__ hidden, const float* __restrict__ dynamic, const float* __restrict__ base,
+    float* __restrict__ x, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group,
+    unsigned int block
+) {
+    run_dflash_conv_add<false>(hidden, dynamic, base, x, rows, cols, taps, group, block);
+}
+
+extern "C" __global__ void dflash_conv_add_pow2(
+    const float* __restrict__ hidden, const float* __restrict__ dynamic, const float* __restrict__ base,
+    float* __restrict__ x, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group,
+    unsigned int block
+) {
+    run_dflash_conv_add<true>(hidden, dynamic, base, x, rows, cols, taps, group, block);
 }
 
 TANDEM_DEVICE_INLINE u64 candidate_key(float value, unsigned int index) {

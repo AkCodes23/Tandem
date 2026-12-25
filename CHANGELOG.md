@@ -12,14 +12,17 @@ Released on 25 December 2026. The [release notes](docs/releases/0.2.1.md) list t
 - **Prompt-chunk draft room.** `src/scheduler/batcher/draft_room.rs` reserves draft rows inside the prompt chunk, at most half of it, so drafts do not expand a pass beyond its normal size.
 - **Dynamic CPU row claiming.** `src/cpu/thread_pool.rs` replaces static row partitions with atomic chunk claiming and replaces unbounded caller spin waiting with a short spin followed by a condvar wait.
 - **Register-cached RMSNorm.** `kernels/fused_ops.cu` caches rows and preloads weights before barriers for `cols <= 4096` with identical FP32 reduction order.
-- **Multi-SM parallel greedy argmax.** `kernels/ops.cu` and `src/ops/gpu.rs` split large-vocabulary greedy token selection (`rows <= 32`, `cols >= 16,384`) across SMs using a fixed 8 KiB partials buffer.
+- **Multi-SM parallel greedy argmax.** `kernels/ops.cu` and `src/ops/gpu.rs` split large-vocabulary greedy token selection (`rows <= 64`, `cols >= 16,384`) across SMs using `parts = 32` for `rows <= 32` and `16` for `33..=64` inside the same fixed `8 KiB` partials buffer.
+- **Restored `multiply_gated` warp exit.** `kernels/packed.cu` and `src/ops/packed.rs` restore warp early-exit with a `gates % LAUNCH_WARPS == 0` guard in `can_gate()`, returning `packed_q4_k_gated` spills to `32/32/32` bytes.
+- **Power-of-two `BlockConv`.** `kernels/dflash.cu` and `src/ops/dflash.rs` add `dflash_conv_acts_pow2` and `dflash_conv_add_pow2`, removing runtime `%` and `/`.
+- **Zero-alloc unused-copy buffer.** `src/speculative/choice.rs` reuses one `Vec<u32>` buffer instead of cloning candidate tokens per round.
 - **Smaller gated FFN scratch.** `src/model/scratch.rs` and `src/model/mod.rs` reclaim `22.90 MiB` arena VRAM on Qwen3-8B plus DFlash2 and `35.20 MiB` on Qwen2.5-3B with a runtime bounds guard before unfused `multiply_stack`.
 - **Coalesced SSE streaming.** `src/server/response.rs` combines `format.start()` with the first streamed delta and reuses one connection buffer.
 
 ### New
 
 - **Drafter KV persistence.** `prefix_store` saves and restores draft model KV state alongside the main model and reports saved prompt files that cannot be used or restored.
-- **Benchmark GPU clock sampling.** `scripts/bench_serving.py` samples `nvidia-smi` every 250 ms when present, reports `clock_valid` based on a 2.0% slow-sample threshold, and includes `gpu_clocks` in `BENCH_JSON`.
+- **Benchmark GPU clock sampling.** `scripts/bench_serving.py` streams one persistent `nvidia-smi -lms 250` process when present, reports `clock_valid` based on a 2.0% slow-sample threshold, and includes `gpu_clocks` in `BENCH_JSON`.
 - **Linux CI workflow.** `.github/workflows/ci.yml` runs non-GPU unit tests, non-GPU integration tests, `scripts/test_bench_serving.py`, and version checks on Ubuntu.
 
 ### Fixed

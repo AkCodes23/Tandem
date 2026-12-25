@@ -16,8 +16,9 @@ pub const FUSED_OPS_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused
 
 const DEFAULT_BLOCK_SIZE: u32 = 256;
 const MAX_BLOCK_THREADS: u32 = 1024;
-const GREEDY_SPLIT_MAX_ROWS: u32 = 32;
+const GREEDY_SPLIT_MAX_ROWS: u32 = 64;
 const GREEDY_SPLIT_MAX_PARTS: u32 = 32;
+const GREEDY_SPLIT_PARTIALS_U64: usize = 1024; // max(32 * 32, 64 * 16) = 8 KiB (zero extra VRAM)
 const GREEDY_SPLIT_MIN_COLS: u32 = 16_384;
 const GEMV_BLOCK_SIZE: u32 = 128; // 4 warps = 4 output rows per CTA
 const GEMV_WARPS_PER_BLOCK: u32 = GEMV_BLOCK_SIZE / 32;
@@ -1057,8 +1058,7 @@ impl GpuOps {
         let fn_greedy_tokens_f32 = ops_module.function("greedy_tokens_f32")?;
         let fn_greedy_tokens_stage1_f32 = ops_module.function("greedy_tokens_stage1_f32")?;
         let fn_greedy_tokens_stage2_u64 = ops_module.function("greedy_tokens_stage2_u64")?;
-        let greedy_partials_bytes =
-            (GREEDY_SPLIT_MAX_ROWS * GREEDY_SPLIT_MAX_PARTS) as usize * size_of::<u64>();
+        let greedy_partials_bytes = GREEDY_SPLIT_PARTIALS_U64 * size_of::<u64>();
         let greedy_partials = ctx.alloc(greedy_partials_bytes)?;
         let fn_softmax_rows_f32 = ops_module.function("softmax_rows_f32")?;
         let fn_add_residual_f32 = ops_module.function("add_residual_f32")?;
@@ -1307,7 +1307,8 @@ impl GpuOps {
         ensure_positive_u32(CONTEXT, "cols", cols)?;
 
         if rows <= GREEDY_SPLIT_MAX_ROWS && cols >= GREEDY_SPLIT_MIN_COLS {
-            let parts = (GREEDY_SPLIT_MAX_PARTS / rows.min(4)).clamp(4, GREEDY_SPLIT_MAX_PARTS);
+            let parts = if rows <= 32 { GREEDY_SPLIT_MAX_PARTS } else { GREEDY_SPLIT_MAX_PARTS / 2 };
+            debug_assert!((rows * parts) as usize <= GREEDY_SPLIT_PARTIALS_U64);
             let mut logits_raw = logits.as_raw();
             let mut partials_raw = self.greedy_partials.ptr().as_raw();
             let mut rows_arg = rows;

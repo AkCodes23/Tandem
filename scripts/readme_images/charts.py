@@ -211,13 +211,13 @@ def after_idle(theme, data):
 
 
 def long_context(theme, data):
-    c = Canvas(theme, WIDTH, 350, "Long contexts with Qwen3-8B, version 0.2.0", "Started with 24,576 or 32,768 tokens, TANDEM 0.2.0 is faster, and in the second case it shortens the context to about 25,000. When it has to keep all 32,768 tokens, llama.cpp is about twice as fast, because it keeps all layers on the GPU.")
-    legend(c, 20, 28, (SECOND, OTHER))
+    c = Canvas(theme, WIDTH, 350, "Long contexts with Qwen3-8B, version 0.2.1", "Started with 32,768 tokens, TANDEM 0.2.1 keeps 26,976 tokens on the GPU and leads llama.cpp by 10 to 13 percent. When it keeps all 32,768 tokens with 3 layers on the CPU, it reaches 44 and 155 tokens per second against 61 and 220 for llama.cpp.")
+    legend(c, 20, 28, (NOW, OTHER))
     c.text(WIDTH - 20, 28, "Qwen3-8B, tokens per second, higher is better", 14, "soft", anchor="end")
     for index, panel in enumerate(data["long_context"]):
-        rows = [[label, None, ours, None, theirs] for label, ours, theirs in panel["rows"]]
-        columns(c, 20 + index * 440, 290, 400, 170, panel["title"], {"rows": rows}, (SECOND, OTHER), 40)
-    c.text(20, 336, "No drafting, and an 8-bit KV cache. In the middle pair TANDEM holds about 25,000 tokens and llama.cpp all 32,768.", 13, "soft")
+        rows = [[label, None, None, ours, theirs] for label, ours, theirs in panel["rows"]]
+        columns(c, 20 + index * 440, 290, 400, 170, panel["title"], {"rows": rows}, (NOW, OTHER), 44)
+    c.text(20, 336, "No drafting, and an 8-bit KV cache. In the left pair TANDEM 0.2.1 holds 26,976 tokens on the GPU and llama.cpp holds all 32,768.", 13, "soft")
     return c.svg()
 
 

@@ -17,44 +17,44 @@ The picture replays a recording at real speed. Sixteen users ask Qwen2.5-3B at t
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/glance-dark.svg">
-  <img src="docs/images/glance-light.svg" alt="Four results of version 0.2.1. Code, 8B, 4 users: 433 tok/s, against 283 for 0.2.0 and 315 for llama.cpp. Chat, 8B, 4 users: 357 tok/s, against 236 for 0.2.0 and 237 for llama.cpp. Edit, 8B, 1 user: 516 tok/s, against 465 for 0.2.0 and 339 for llama.cpp. 16 users, 3B plain: 1,908 tok/s, against 1,899 for 0.2.0 and 1,261 for llama.cpp." width="880">
+  <img src="docs/images/glance-light.svg" alt="Four results of version 0.2.1. Code, 8B, 4 users: 423 tok/s, against 283 for 0.2.0 and 289 for llama.cpp. Chat, 8B, 4 users: 338 tok/s, against 236 for 0.2.0 and 213 for llama.cpp. Edit, 8B, 1 user: 484 tok/s, against 465 for 0.2.0 and 324 for llama.cpp. 16 users, 3B plain: 1,877 tok/s, against 1,899 for 0.2.0 and 1,244 for llama.cpp." width="880">
 </picture>
 
-The four cards show final tuned `0.2.1` medians from clock-gated runs on 25 December 2026. A token is a word or part of a word, and "tok/s" means tokens per second. "8B" is Qwen3-8B, and "3B" is Qwen2.5-3B. The first three cards use the DFlash2 drafter. See [Benchmarks](docs/BENCHMARKS.md#version-021) and [Release notes for 0.2.1](docs/releases/0.2.1.md) for full tables and run settings.
+The four cards show final `0.2.1` medians from one unified clock-gated run on 25 December 2026. A token is a word or part of a word, and "tok/s" means tokens per second. "8B" is Qwen3-8B, and "3B" is Qwen2.5-3B. The first three cards use the DFlash2 drafter. See [Benchmarks](docs/BENCHMARKS.md#version-021) and [Release notes for 0.2.1](docs/releases/0.2.1.md) for full tables and run settings.
 
 > **This is an early version.** It was built for and tested on one laptop, an RTX 5050 with 8 GB, a Ryzen 9 8940HX and 16 GB of memory. Options may change before 1.0.
 
 ## Results
 
-The chart below places TANDEM `0.1.0`, `0.2.0`, `0.2.1` and `llama.cpp b13581` side by side. The top three sections come from the 25 December 2026 clock-gated run (`0.0%` slow samples, `0` errors). Earlier rows from 24 December show `not run` under `0.2.1`.
+The chart below places TANDEM `0.1.0`, `0.2.0`, `0.2.1` and `llama.cpp b13581` side by side. Every row in the `0.2.1` column comes from the final `0.2.1` release binary measured on 25 December 2026 (`0` errors across every run).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.svg">
-  <img src="docs/images/overview-light.svg" alt="Table with bars comparing TANDEM 0.1.0, 0.2.0, 0.2.1 and llama.cpp. On 25 December 2026, TANDEM 0.2.1 leads llama.cpp on all five 1-user 8B drafted tasks by 23% to 47%, on all five 4-user 8B drafted tasks by 17% to 48%, and on 16-user 3B without drafting by 50%. Historical 24 December rows are marked not run for 0.2.1." width="880">
+  <img src="docs/images/overview-light.svg" alt="Table with bars comparing TANDEM 0.1.0, 0.2.0, 0.2.1 and llama.cpp across every measured workload. On 25 December 2026, final TANDEM 0.2.1 leads llama.cpp on all five 1-user 8B drafted tasks by 28% to 49%, on all five 4-user 8B drafted tasks by 27% to 59%, on 16-user 3B without drafting by 51%, on all plain 3B and 8B tasks, on all waiting-time rows, and on 32k context when keeping 26,976 tokens on GPU." width="880">
 </picture>
 
-- **How to read it.** The four columns list measured medians for `0.1.0`, `0.2.0`, `0.2.1` and `llama.cpp`. A blue bar shows how much faster `0.2.1` is than `llama.cpp`. Muted blue bars mark historical `0.2.0` rows that were not rerun on `0.2.1`.
-- **Direct 3-way table (`25 December 2026`).** All numbers on a row come from the same alternating session with `temperature=0`, a 250 ms `nvidia-smi` clock check and `/no_think` on Qwen3-8B. `0.1.0` was not included in this session. `llama.cpp b13581` used up to 15 drafted tokens for 1 user and up to 7 for 4 users.
+- **How to read it.** The four columns list measured medians for `0.1.0`, `0.2.0`, `0.2.1` and `llama.cpp`. A blue bar shows how much faster `0.2.1` is than `llama.cpp`. Every `0.2.1` row is measured; `0.1.0` was not run on the newest prompt sets.
+- **Unified headline table (`25 December 2026`).** All `0.2.1` and `llama.cpp` numbers on a row come from the same 3-round alternating session with `temperature=0`, a 250 ms `nvidia-smi` clock check and `/no_think` on Qwen3-8B. `0.2.0` numbers come from the earlier 3-way clock-gated run. `0.1.0` was not run on this prompt set. `llama.cpp b13581` used up to 15 drafted tokens for 1 user and up to 7 for 4 users.
 
 | Workload | `0.1.0` | `0.2.0` | `0.2.1` | `llama.cpp` | `0.2.1` vs `llama.cpp` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Chat, 8B with a drafter, 1 user | not run | 137.18 | **137.51** | 107.21 | +28.3% |
-| Reasoning, 8B with a drafter, 1 user | not run | 349.53 | **351.61** | 276.40 | +27.2% |
-| Code, 8B with a drafter, 1 user | not run | 213.33 | **214.04** | 165.42 | +29.4% |
-| Edit, 8B with a drafter, 1 user | not run | 464.93 | **498.32** | 338.84 | +47.1% |
-| Summary, 8B with a drafter, 1 user | not run | 181.56 | **180.60** | 146.42 | +23.3% |
-| Chat, 8B with a drafter, 4 users | not run | 236.01 | **350.80** | 237.13 | +47.9% |
-| Reasoning, 8B with a drafter, 4 users | not run | 357.27 | **509.71** | 385.32 | +32.3% |
-| Code, 8B with a drafter, 4 users | not run | 283.31 | **419.44** | 315.42 | +33.0% |
-| Edit, 8B with a drafter, 4 users | not run | 257.58 | **291.55** | 243.31 | +19.8% |
-| Summary, 8B with a drafter, 4 users | not run | 158.73 | **185.62** | 158.45 | +17.1% |
-| 16 users, 3B without drafting | not run | 1,898.66 | **1,891.91** | 1,260.92 | +50.0% |
+| Chat, 8B with a drafter, 1 user | not run | 137.18 | **137.82** | 105.75 | +30.3% |
+| Reasoning, 8B with a drafter, 1 user | not run | 349.53 | **353.35** | 271.08 | +30.3% |
+| Code, 8B with a drafter, 1 user | not run | 213.33 | **215.24** | 162.04 | +32.8% |
+| Edit, 8B with a drafter, 1 user | not run | 464.93 | **483.76** | 324.35 | +49.1% |
+| Summary, 8B with a drafter, 1 user | not run | 181.56 | **179.73** | 139.85 | +28.5% |
+| Chat, 8B with a drafter, 4 users | not run | 236.01 | **337.62** | 212.92 | +58.6% |
+| Reasoning, 8B with a drafter, 4 users | not run | 357.27 | **516.63** | 364.90 | +41.6% |
+| Code, 8B with a drafter, 4 users | not run | 283.31 | **423.16** | 288.50 | +46.7% |
+| Edit, 8B with a drafter, 4 users | not run | 257.58 | **285.55** | 224.48 | +27.2% |
+| Summary, 8B with a drafter, 4 users | not run | 158.73 | **181.39** | 142.31 | +27.5% |
+| 16 users, 3B without drafting | not run | 1,898.66 | **1,877.03** | 1,244.01 | +50.9% |
 
-A follow-up A/B tuning pass on `0.2.1` lifted 1-user Qwen3-8B drafted medians by another `+1.17%` to `+5.19%` (edit reached `516.33 tok/s`) and raised 16-user Qwen2.5-3B to `1,908.45 tok/s` (`+51.4%` over `llama.cpp`). [BENCHMARKS.md](docs/BENCHMARKS.md#version-021) has the min-max ranges and both tables.
+[BENCHMARKS.md](docs/BENCHMARKS.md#version-021) lists every min-max range plus the full `0.2.1` matrix covering plain 3B and 8B, GPU and CPU splits, waiting times, 32,768-token context, 1 to 4 user drafter pairs and copies, the 16-user recording, and 8-bit KV cache accuracy.
 
 - **Models.** "8B" is Qwen3-8B and "3B" is Qwen2.5-3B, both at 4 bits. With default settings TANDEM copies drafts from the chat on the 3B, and llama.cpp does not draft.
 - **Drafting.** In the rows with a drafter both programs draft.
-- **Long context.** In the historical 24 December rows labeled "0.2.0 keeps 25,000 tokens", TANDEM `0.2.0` keeps 25,056 tokens while `llama.cpp` and `0.1.0` keep all 32,768.
+- **Long context.** In the rows labeled "0.2.1 keeps 26,976 tokens", TANDEM `0.2.1` keeps 26,976 tokens on GPU while `llama.cpp` keeps all 32,768.
 - **Several users.** Speed counts all users together.
 
 Historical rows from 24 December are short, most have one text, and most have no clock record. Treat differences of a few percent as noise. [BENCHMARKS.md](docs/BENCHMARKS.md) lists every table with its settings.
@@ -90,25 +90,26 @@ On the left, other users wait while the engine reads one user's long prompt. TAN
 
 | Case | TANDEM | llama.cpp |
 |---|---:|---:|
-| Qwen3-8B that must keep all of a 32,768-token context, 1 user (`0.2.0`) | 35 tok/s | **62 tok/s** |
-| The same with 4 users (`0.2.0`) | 112 tok/s | **221 tok/s** |
+| Qwen3-8B that must keep all of a 32,768-token context, 1 user (`0.2.1`) | 44 tok/s | **61 tok/s** |
+| The same with 4 users (`0.2.1`) | 155 tok/s | **220 tok/s** |
+| Summary on Qwen3-8B with a drafter, 2 users who send the same text (`0.2.1`) | 265 tok/s | **273 tok/s** |
 | One of seven edit texts on Qwen3-8B with a drafter, 1 user (`0.2.0`) | 400 tok/s | **466 tok/s** |
-| Summary on Qwen3-8B with a drafter, 2 users who send the same text (`0.2.0`) | 205 tok/s | **243 tok/s** |
 | First token for 16 users who repeat a prompt, Qwen2.5-3B (`0.2.0`) | 42 ms | **40 ms** |
 | Qwen2.5-3B without drafting, after 15 idle seconds (`0.1.0`) | 111 tok/s | **138 tok/s** |
 | Reasoning on Qwen3-8B with a drafter, after 15 idle seconds (`0.1.0`) | 256 tok/s | **278 tok/s** |
 
-In `0.2.1`, shared drafter passes moved all four 4-user Qwen3-8B drafted tasks (chat, reasoning, code and summary) ahead of `llama.cpp` by `+17%` to `+48%`. [After idle time](docs/BENCHMARKS.md#after-idle-time) the driver often holds the GPU at half its clock speed for about 20 seconds. llama.cpp is also faster in some [chats with several turns](docs/BENCHMARKS.md#chats-with-several-turns).
+In `0.2.1`, shared drafter passes moved all five 4-user Qwen3-8B drafted tasks ahead of `llama.cpp` by `+27%` to `+59%` on distinct texts and `+15%` to `+77%` on repeated texts. With `--full-context` at 32,768 tokens, `0.2.1` keeps 33 of 36 layers on GPU (`44` and `155 tok/s`, up from `35` and `112` in `0.2.0`). [After idle time](docs/BENCHMARKS.md#after-idle-time) the driver often holds the GPU at half its clock speed for about 20 seconds. llama.cpp is also faster in some [chats with several turns](docs/BENCHMARKS.md#chats-with-several-turns).
 
 ## New in 0.2.1
 
-Version `0.2.1` adds shared multi-user drafting, kernel and scratch memory changes, prompt caching beside a drafter, and chat history recovery. In clock-gated runs on the RTX 5050 Laptop, 4-user Qwen3-8B with DFlash2 leads `llama.cpp` by `+17%` to `+48%` on all five tasks. Sixteen-user Qwen2.5-3B reaches `1,908 tok/s` (`+51%` over `llama.cpp`). See [Benchmarks](docs/BENCHMARKS.md#version-021) and the [release notes for 0.2.1](docs/releases/0.2.1.md).
+Version `0.2.1` adds shared multi-user drafting, kernel and scratch memory fixes, prompt caching beside a drafter, and chat history recovery. In unified clock-gated runs on the RTX 5050 Laptop, 1-user Qwen3-8B with DFlash2 leads `llama.cpp` by `+29%` to `+49%`, 4-user distinct tasks lead by `+27%` to `+59%`, and 16-user Qwen2.5-3B reaches `1,877 tok/s` (`+51%` over `llama.cpp`, `1,954 tok/s` on the 3-run README recording). See [Benchmarks](docs/BENCHMARKS.md#version-021) and the [release notes for 0.2.1](docs/releases/0.2.1.md).
 
 - **Shared drafter passes.** `src/speculative/together.rs` drafts for up to four users in one drafter pass, and for five to eight users in two shared passes. A user with a nearly sure copy from the chat keeps that copy.
 - **Prompt-chunk draft room.** `src/scheduler/batcher/draft_room.rs` takes draft rows from the active prompt chunk, at most half of the chunk. Drafts do not push a pass past its normal size.
 - **Drafter KV persistence.** `prefix_store` saves and restores draft model KV state beside the main model when `--prefix-cache-dir` is set. It reports saved files that cannot be used or restored.
-- **Kernel, memory and streaming changes.** Register-cached RMSNorm, multi-SM parallel `greedy_tokens_f32`, gated FFN scratch shrinking (`-22.90 MiB` on 8B with DFlash2 and `-35.20 MiB` on 3B), and coalesced SSE streaming.
+- **Kernel, memory and streaming fixes.** Restored warp early-exit in `multiply_gated` (`packed_q4_k_gated` spills back to `32/32/32` bytes), widened split `greedy_tokens_f32` to `64` rows with `parts = 32` or `16` at `0` extra VRAM, specialized power-of-two `BlockConv` in `kernels/dflash.cu`, replaced per-round `UnusedCopy` cloning with a reusable buffer, register-cached RMSNorm, shrank gated FFN scratch (`-22.90 MiB` on 8B with DFlash2 and `-35.20 MiB` on 3B), and coalesced SSE streaming.
 - **Cut tool call recovery.** TANDEM now accepts unfinished tool call JSON in chat history as a JSON string and treats empty arguments as an empty object. Later turns no longer fail with HTTP 400.
+- **Persistent clock sampling.** `scripts/bench_serving.py` streams one `nvidia-smi -lms 250` process instead of spawning a subprocess per sample.
 
 See the [release notes for 0.2.1](docs/releases/0.2.1.md) for details and verification results.
 
@@ -210,7 +211,7 @@ With the 16-bit KV cache, the token probabilities are close to the reference on 
 
 | Next | About | State |
 |---|---|---|
-| Longer contexts | Keep an 8B model whole on the GPU beyond 25,056 tokens | Planned |
+| Longer contexts | Keep an 8B model whole on the GPU beyond 26,976 tokens | Planned |
 | Agents | Longer tasks with real agent programs | Next |
 | Low clocks | Find out why the driver slows the GPU down during idle pauses and steady work | Open question |
 | Shared drafting benchmarks | `src/speculative/together.rs` shares drafter passes for up to 8 users; clock-gated 4-user runs lead `llama.cpp` on all five tasks | Done in 0.2.1 |

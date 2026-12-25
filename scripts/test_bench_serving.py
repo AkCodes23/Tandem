@@ -154,6 +154,47 @@ class BenchServingTests(unittest.TestCase):
         self.assertIsNone(bench_serving.parse_nvidia_smi_line(""))
         self.assertIsNone(bench_serving.parse_nvidia_smi_line("nan, 11801, 58.42, P0"))
 
+    def test_persistent_stream_sampler_parses_and_terminates_cleanly(self) -> None:
+        class FakeProc:
+            def __init__(self, lines: list[str]) -> None:
+                self.stdout = io.StringIO("".join(lines))
+                self.terminated = False
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        fake_proc = FakeProc([
+            "2640, 11001, 88.5, P2\n",
+            "bad, line\n",
+            "2685, 11001, 92.1, P2\n",
+        ])
+        captured_cmd: list[str] = []
+
+        def fake_popen(cmd, **_kwargs):
+            captured_cmd.extend(cmd)
+            return fake_proc
+
+        sampler = bench_serving.GpuClockSampler(
+            enabled=True,
+            interval_ms=250,
+            which_fn=lambda _name: "nvidia-smi",
+            popen_fn=fake_popen,
+        )
+        sampler.start()
+        if sampler._thread is not None:
+            sampler._thread.join(timeout=2.0)
+        result = sampler.stop()
+        self.assertTrue(fake_proc.terminated)
+        self.assertIn("-lms", captured_cmd)
+        self.assertIn("250", captured_cmd)
+        self.assertTrue(result["available"])
+        self.assertEqual(result["sample_count"], 2)
+        self.assertEqual(result["slow_sample_pct"], 0.0)
+        self.assertTrue(result["clock_valid"])
+
 
 if __name__ == "__main__":
     unittest.main()
