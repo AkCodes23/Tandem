@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{self, File};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -15,7 +15,11 @@ use crate::server::http::{CompletionRequest, EngineCommand};
 const SOON: Duration = Duration::from_secs(4);
 
 fn save_prompts(folder: &Folder, prompts: &[Vec<u32>], new_tokens: usize) -> Vec<Vec<u32>> {
-    let mut host = Host::start(folder, PLAIN);
+    save_prompts_with(PLAIN, folder, prompts, new_tokens)
+}
+
+fn save_prompts_with(setup: Setup, folder: &Folder, prompts: &[Vec<u32>], new_tokens: usize) -> Vec<Vec<u32>> {
+    let mut host = Host::start(folder, setup);
     let ask = |prompt: &Vec<u32>| {
         let answer = host.ask(prompt, new_tokens);
         host.settle();
@@ -179,10 +183,21 @@ fn an_idle_loop_sleeps_while_every_buffer_is_stuck() {
 
 #[test]
 fn a_client_that_leaves_while_held_costs_nothing_and_disturbs_nobody() {
-    let folder = Folder::new("leaves");
+    check_clients_that_leave("leaves", PLAIN);
+}
+
+#[test]
+fn a_client_that_leaves_while_the_cache_of_the_draft_model_loads_disturbs_nobody() {
+    let counters = check_clients_that_leave("leaves_drafter", DRAFTED).serve.counters();
+    assert!(counters.accepted_rows > 0);
+    assert_eq!(counters.failed_drafts, 0);
+}
+
+fn check_clients_that_leave(folder: &str, setup: Setup) -> Host {
+    let folder = Folder::new(folder);
     let prompts = salted_prompts(3, 40);
-    let expected = save_prompts(&folder, &prompts, 20);
-    let mut host = Host::start(&folder, PLAIN);
+    let expected = save_prompts_with(setup, &folder, &prompts, 20);
+    let mut host = Host::start(&folder, setup);
     host.disk.set_stuck(true);
     let gone: Vec<Client> = prompts[..2].iter().map(|prompt| host.submit(request(prompt, 200))).collect();
     let mut stays = host.submit(request(&prompts[2], 20));
@@ -197,6 +212,8 @@ fn a_client_that_leaves_while_held_costs_nothing_and_disturbs_nobody() {
     let health = host.serve.health();
     assert_eq!((health.active, health.queued, health.active_kv_blocks), (0, 0, 0));
     assert!(host.serve.counters().decode_rows <= 20, "nothing was generated for the clients that left");
+    assert!(host.restored() >= 40, "the prompt of the client that stayed came from disk");
+    host
 }
 
 fn busy_beside_a_held_prompt(folder: &str, kv_blocks: usize) -> (Host, Client, Client) {
@@ -329,7 +346,7 @@ fn a_prompt_whose_end_was_used_last_still_loses_its_end_first() {
     save_prompts(&folder, std::slice::from_ref(&long), 1);
     for path in folder.files() {
         let name = path.file_name().expect("name").to_string_lossy().into_owned();
-        let first: u64 = name.split('-').nth(3).expect("first block").parse().expect("number");
+        let first: u64 = name.rsplit('-').nth(1).expect("first block").parse().expect("number");
         set_age(&path, Duration::from_secs(1000 - first));
     }
 
@@ -549,27 +566,89 @@ fn held_requests_with_costly_grammars_do_not_all_start_in_one_step() {
     assert!(answered.len() > 3, "{answered:?}");
 }
 
-#[test]
-fn a_loaded_draft_model_keeps_saved_prompts_on_disk_and_still_reuses_memory() {
-    let folder = Folder::new("beside_drafter");
-    let prompts = salted_prompts(2, 40);
-    let plain = save_prompts(&folder, &prompts[..1], 48);
-    let mut host = Host::start(&folder, PLAIN);
-    host.serve.engine_mut().has_drafter = true;
+const DRAFTED: Setup = Setup { drafter: 1, ..PLAIN };
 
-    let from_disk = host.ask(&prompts[0], 48);
-    let drafted = host.serve.engine().drafted_blocks;
-    let rows = host.serve.counters().prefill_rows;
-    let from_memory = host.ask(&prompts[0], 48);
-    let reused_rows = host.serve.counters().prefill_rows - rows;
-    host.ask(&prompts[1], 48);
+fn save_beside_drafter(folder: &Folder, prompt: &[u32]) -> Vec<u32> {
+    let mut host = Host::start(folder, DRAFTED);
+    let answer = host.ask(prompt, 48);
     host.settle();
-    drop(host);
+    answer
+}
 
-    assert_eq!([&from_disk, &from_memory], [&plain[0]; 2]);
-    assert!(drafted > 0, "a saved prompt is read in full, so the draft model knows it");
-    assert!(reused_rows < rows / 2, "{reused_rows} of {rows} rows were read again");
-    let mut host = Host::start(&folder, PLAIN);
-    host.ask(&prompts[1], 1);
-    assert_eq!(host.restored(), 40, "prompts are still saved beside a draft model");
+fn damage_every_file(folder: &Folder, change: impl Fn(&mut Vec<u8>)) {
+    for path in folder.files() {
+        let mut bytes = fs::read(&path).expect("read");
+        change(&mut bytes);
+        fs::write(&path, bytes).expect("write");
+    }
+}
+
+#[test]
+fn a_restarted_loop_restores_what_the_draft_model_knew_about_a_prompt() {
+    let folder = Folder::new("beside_drafter");
+    let saved = prompt(1, 40);
+    let expected = save_beside_drafter(&folder, &saved);
+
+    let mut host = Host::start(&folder, DRAFTED);
+    let from_disk = host.ask(&saved, 48);
+    let counters = host.serve.counters();
+
+    assert_eq!(from_disk, expected);
+    assert_eq!(host.restored(), 40);
+    assert!(counters.prefill_rows <= 16, "{} rows were read again", counters.prefill_rows);
+    assert!(host.serve.engine().drafted_blocks > 0);
+    assert_eq!(counters.failed_drafts, 0, "the draft model knows the restored text");
+    assert_eq!(counters.accepted_rows, counters.drafted_rows);
+}
+
+#[test]
+fn prompts_saved_beside_another_draft_model_are_read_again_and_kept() {
+    let folder = Folder::new("other_drafter");
+    let saved = prompt(1, 40);
+    let expected = save_beside_drafter(&folder, &saved);
+    let files = folder.files().len();
+
+    for drafter in [0, 2] {
+        let mut host = Host::start(&folder, Setup { drafter, ..PLAIN });
+        assert_eq!(host.keeper().counters().files_of_other_settings, files as u64);
+        let answer = host.ask(&saved, 48);
+
+        assert_eq!(answer, expected, "draft model {drafter}");
+        assert_eq!((host.restored(), host.serve.counters().failed_drafts), (0, 0));
+        drop(host);
+        assert!(folder.files().len() >= files);
+    }
+    let mut host = Host::start(&folder, DRAFTED);
+    host.ask(&saved, 1);
+    assert_eq!(host.restored(), 40);
+}
+
+#[test]
+fn damage_in_the_part_of_the_draft_model_is_noticed_and_the_text_is_read_again() {
+    let folder = Folder::new("damaged_drafter");
+    let saved = prompt(1, 40);
+    let expected = save_beside_drafter(&folder, &saved);
+    damage_every_file(&folder, |bytes| *bytes.last_mut().expect("a payload") ^= 1);
+
+    let mut host = Host::start(&folder, DRAFTED);
+    let answer = host.ask(&saved, 48);
+
+    assert_eq!(answer, expected);
+    assert_eq!((host.restored(), host.serve.counters().failed_drafts), (0, 0));
+    assert!(host.keeper().counters().refused_files > 0);
+}
+
+#[test]
+fn files_cut_short_before_the_start_are_counted_and_the_text_is_read_again() {
+    let folder = Folder::new("cut_drafter");
+    let saved = prompt(1, 40);
+    let expected = save_beside_drafter(&folder, &saved);
+    let files = folder.files().len();
+    damage_every_file(&folder, |bytes| bytes.truncate(bytes.len() - BLOCK_BYTES));
+
+    let mut host = Host::start(&folder, DRAFTED);
+
+    assert_eq!(host.keeper().counters().refused_files, files as u64);
+    assert_eq!(host.ask(&saved, 48), expected);
+    assert_eq!((host.restored(), host.serve.counters().failed_drafts), (0, 0));
 }

@@ -2,8 +2,8 @@ use std::fmt;
 
 use crate::cuda::DevicePtr;
 use crate::error::{Result, TandemError};
-use crate::memory::GPU_ALIGNMENT_BYTES;
 
+pub const GPU_ALIGNMENT_BYTES: usize = 256;
 pub const MAX_TENSOR_RANK: usize = 4;
 
 #[repr(u8)]

@@ -1,83 +1,5 @@
 #include "common.cuh"
 
-// Self-contained IEEE-754 half / bfloat16 conversion helpers (NVRTC-safe, no system headers).
-
-TANDEM_DEVICE_INLINE float f16_to_f32(unsigned short h) {
-    const unsigned int sign = (static_cast<unsigned int>(h & 0x8000u)) << 16u;
-    const unsigned int exp = static_cast<unsigned int>((h >> 10u) & 0x1Fu);
-    unsigned int mant = static_cast<unsigned int>(h & 0x03FFu);
-
-    unsigned int bits;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            bits = sign;
-        } else {
-            unsigned int shift = 0u;
-            while ((mant & 0x0400u) == 0u) {
-                mant <<= 1u;
-                shift += 1u;
-            }
-            mant &= 0x03FFu;
-            const unsigned int f_exp = (127u - 14u - shift) << 23u;
-            bits = sign | f_exp | (mant << 13u);
-        }
-    } else if (exp == 31u) {
-        bits = sign | 0x7F800000u | (mant << 13u);
-    } else {
-        const unsigned int f_exp = (exp + (127u - 15u)) << 23u;
-        bits = sign | f_exp | (mant << 13u);
-    }
-    return __uint_as_float(bits);
-}
-
-TANDEM_DEVICE_INLINE unsigned short f32_to_f16(float f) {
-    const unsigned int bits = __float_as_uint(f);
-    const unsigned int sign = (bits >> 16u) & 0x8000u;
-    const unsigned int abs_bits = bits & 0x7FFFFFFFu;
-
-    if (abs_bits > 0x7F800000u) {
-        const unsigned int nan_payload = ((abs_bits >> 13u) & 0x03FFu) | 0x0200u;
-        return static_cast<unsigned short>(sign | 0x7C00u | nan_payload);
-    }
-    if (abs_bits >= 0x47800000u) {
-        return static_cast<unsigned short>(sign | 0x7C00u);
-    }
-    if (abs_bits < 0x38800000u) {
-        if (abs_bits < 0x33000000u) {
-            return static_cast<unsigned short>(sign);
-        }
-        const unsigned int exp_f32 = abs_bits >> 23u;
-        const unsigned int mant = (abs_bits & 0x007FFFFFu) | 0x00800000u;
-        const unsigned int shift = 126u - exp_f32;
-        unsigned int sub = mant >> shift;
-        const unsigned int rem_mask = (1u << shift) - 1u;
-        const unsigned int rem = mant & rem_mask;
-        const unsigned int half = 1u << (shift - 1u);
-        if (rem > half || (rem == half && (sub & 1u) != 0u)) {
-            sub += 1u;
-        }
-        return static_cast<unsigned short>(sign | sub);
-    }
-
-    const unsigned int val = abs_bits - 0x38000000u;
-    const unsigned int lsb = (val >> 13u) & 1u;
-    const unsigned int rounded = (val + 0x0FFFu + lsb) >> 13u;
-    return static_cast<unsigned short>(sign | rounded);
-}
-
-TANDEM_DEVICE_INLINE float bf16_to_f32(unsigned short b) {
-    return __uint_as_float(static_cast<unsigned int>(b) << 16u);
-}
-
-TANDEM_DEVICE_INLINE unsigned short f32_to_bf16(float f) {
-    const unsigned int bits = __float_as_uint(f);
-    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
-        return static_cast<unsigned short>((bits >> 16u) | 0x0040u);
-    }
-    const unsigned int lsb = (bits >> 16u) & 1u;
-    return static_cast<unsigned short>((bits + 0x7FFFu + lsb) >> 16u);
-}
-
 TANDEM_DEVICE_INLINE float tandem_warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -106,7 +28,7 @@ extern "C" __global__ void rmsnorm_f32_f16(
 
     float sum_sq = 0.0f;
     for (unsigned int c = threadIdx.x; c < cols; c += blockDim.x) {
-        const float v = f16_to_f32(row_x[c]);
+        const float v = tandem_half_to_float(row_x[c]);
         sum_sq += v * v;
     }
 
@@ -132,8 +54,8 @@ extern "C" __global__ void rmsnorm_f32_f16(
 
     const float inv_rms = warp_sums[0];
     for (unsigned int c = threadIdx.x; c < cols; c += blockDim.x) {
-        const float v = f16_to_f32(row_x[c]);
-        row_out[c] = f32_to_f16(v * inv_rms * weight[c]);
+        const float v = tandem_half_to_float(row_x[c]);
+        row_out[c] = tandem_float_to_half(v * inv_rms * weight[c]);
     }
 }
 
@@ -317,6 +239,59 @@ extern "C" __global__ void greedy_tokens_f32(
     }
 }
 
+extern "C" __global__ void greedy_tokens_stage1_f32(
+    const float* __restrict__ logits,
+    unsigned long long* __restrict__ partials,
+    unsigned int rows,
+    unsigned int cols
+) {
+    const unsigned int row = blockIdx.y;
+    if (row >= rows) {
+        return;
+    }
+    const float* row_logits = logits + static_cast<unsigned long long>(row) * cols;
+    unsigned long long best = 0ull;
+    const unsigned int stride = gridDim.x * blockDim.x;
+    for (unsigned int c = blockIdx.x * blockDim.x + threadIdx.x; c < cols; c += stride) {
+        const unsigned long long key = greedy_key(row_logits[c], c);
+        best = key > best ? key : best;
+    }
+
+    __shared__ unsigned long long warp_best[32];
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int warp = threadIdx.x >> 5u;
+    best = greedy_warp_max(best);
+    if (lane == 0u) {
+        warp_best[warp] = best;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        best = greedy_warp_max(lane < (blockDim.x >> 5u) ? warp_best[lane] : 0ull);
+        if (lane == 0u) {
+            partials[static_cast<unsigned long long>(row) * gridDim.x + blockIdx.x] = best;
+        }
+    }
+}
+
+extern "C" __global__ void greedy_tokens_stage2_u64(
+    const unsigned long long* __restrict__ partials,
+    unsigned int* __restrict__ tokens,
+    unsigned int rows,
+    unsigned int parts
+) {
+    const unsigned int row = blockIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned long long val =
+        lane < parts ? partials[static_cast<unsigned long long>(row) * parts + lane] : 0ull;
+    const unsigned long long best = greedy_warp_max(val);
+    if (lane == 0u) {
+        tokens[row] = best == ~0ull ? 0xFFFFFFFFu : ~static_cast<unsigned int>(best);
+    }
+}
+
 extern "C" __global__ void softmax_rows_f32(
     const float* __restrict__ x,
     float* __restrict__ out,
@@ -422,7 +397,7 @@ extern "C" __global__ void f32_to_f16_vec(
 ) {
     const unsigned long long stride = tandem_global_stride_1d();
     for (unsigned long long i = tandem_global_tid_1d(); i < static_cast<unsigned long long>(n); i += stride) {
-        dst[i] = f32_to_f16(src[i]);
+        dst[i] = tandem_float_to_half(src[i]);
     }
 }
 
@@ -433,7 +408,7 @@ extern "C" __global__ void f16_to_f32_vec(
 ) {
     const unsigned long long stride = tandem_global_stride_1d();
     for (unsigned long long i = tandem_global_tid_1d(); i < static_cast<unsigned long long>(n); i += stride) {
-        dst[i] = f16_to_f32(src[i]);
+        dst[i] = tandem_half_to_float(src[i]);
     }
 }
 
@@ -471,6 +446,6 @@ extern "C" __global__ void embed_lookup_f16(
     const unsigned short* row = table + static_cast<unsigned long long>(token_id) * static_cast<unsigned long long>(dim);
     const unsigned long long stride = tandem_global_stride_1d();
     for (unsigned long long i = tandem_global_tid_1d(); i < static_cast<unsigned long long>(dim); i += stride) {
-        out[i] = f16_to_f32(row[i]);
+        out[i] = tandem_half_to_float(row[i]);
     }
 }

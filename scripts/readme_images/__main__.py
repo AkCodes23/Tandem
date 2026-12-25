@@ -1,13 +1,15 @@
 import json
+import sys
 from pathlib import Path
 
 from . import charts, diagrams
 
-FOLDER = Path(__file__).resolve().parents[2] / "docs" / "images"
+FOLDER = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[2] / "docs" / "images"
 IMAGES = {
     "glance": charts.glance,
     "overview": charts.overview,
     "one-user": charts.one_user,
+    "users-with-drafter": charts.users_with_drafter,
     "many-users": charts.many_users,
     "waiting": charts.waiting,
     "long-context": charts.long_context,

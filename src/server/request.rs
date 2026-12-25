@@ -56,6 +56,18 @@ pub fn parse_completion_request(input: &str, max_deadline_ms: u64) -> Parsed<Com
 }
 
 pub fn completion_request(obj: &JsonObject, max_deadline_ms: u64) -> Parsed<CompletionRequest> {
+    build_completion_request(obj, max_deadline_ms, true)
+}
+
+pub fn completion_request_without_grammar(obj: &JsonObject, max_deadline_ms: u64) -> Parsed<CompletionRequest> {
+    build_completion_request(obj, max_deadline_ms, false)
+}
+
+fn build_completion_request(
+    obj: &JsonObject,
+    max_deadline_ms: u64,
+    compile_grammar: bool,
+) -> Parsed<CompletionRequest> {
     let model = obj.get("model").and_then(JsonValue::as_str).unwrap_or("default").to_string();
     if model.len() > MAX_MODEL_NAME_BYTES {
         return Err(format!("'model' must be at most {MAX_MODEL_NAME_BYTES} bytes"));
@@ -65,18 +77,22 @@ pub fn completion_request(obj: &JsonObject, max_deadline_ms: u64) -> Parsed<Comp
     }
     let messages = parse_messages(obj)?;
     let prompt = parse_prompt(obj, &messages)?;
-    let chat = parse_chat_options(obj, &messages)?;
+    let chat = parse_chat_options(obj, &messages, compile_grammar)?;
     if prompt.is_some() && chat.uses_model_template {
         return Err("'tools' need 'messages', not 'prompt'".to_string());
     }
     let default_length = if chat.thinking == Some(true) { THINKING_TOKENS } else { DEFAULT_MAX_TOKENS };
+    let top_p = parse_bounded_f32(obj, "top_p", 1.0, 1.0)?;
+    if top_p <= 0.0 {
+        return Err("'top_p' must be a finite number in (0.0, 1.0]".to_string());
+    }
     Ok(CompletionRequest {
         model,
         messages,
         prompt,
         max_tokens: parse_max_tokens(obj)?.unwrap_or(default_length),
         temperature: parse_bounded_f32(obj, "temperature", 2.0, 0.0)?,
-        top_p: parse_bounded_f32(obj, "top_p", 1.0, 1.0)?,
+        top_p,
         top_k: parse_count(obj, "top_k", 0)?,
         seed: parse_seed(obj)?,
         stream: parse_flag(obj, "stream")?.unwrap_or(false),
@@ -85,14 +101,18 @@ pub fn completion_request(obj: &JsonObject, max_deadline_ms: u64) -> Parsed<Comp
     })
 }
 
-fn parse_chat_options(obj: &JsonObject, messages: &[ChatMessage]) -> Parsed<ChatOptions> {
+fn parse_chat_options(obj: &JsonObject, messages: &[ChatMessage], compile_grammar: bool) -> Parsed<ChatOptions> {
     let mut tools = parse_tools(obj)?;
     let choice = parse_tool_choice(obj, &tools)?;
     let format = parse_response_format(obj)?;
     let parallel = parse_flag(obj, "parallel_tool_calls")?.unwrap_or(true);
     let thinking = parse_thinking(obj)?;
     let mut relaxed = Vec::new();
-    let grammar = compile_output(&tools, &choice, parallel, format.as_ref(), &mut relaxed)?;
+    let grammar = if compile_grammar {
+        compile_output(&tools, &choice, parallel, format.as_ref(), &mut relaxed)?
+    } else {
+        None
+    };
     if choice == ToolChoice::None {
         tools.clear();
     }
@@ -202,11 +222,11 @@ fn parse_tool_call(call: &JsonValue) -> Parsed<ToolCall> {
     let name = name.ok_or_else(|| "each tool call needs a string 'function.name'".to_string())?;
     check_name(name)?;
     let (arguments, written) = match function.get("arguments") {
-        Some(JsonValue::String(text)) => {
-            let arguments = parse_json(text)
-                .map_err(|err| format!("the arguments of the call to '{name}' are not valid JSON: {err}"))?;
-            (arguments, Some(text.clone()))
-        }
+        Some(JsonValue::String(text)) if text.trim().is_empty() => (JsonValue::Object(JsonObject::default()), None),
+        Some(JsonValue::String(text)) => match parse_json(text) {
+            Ok(arguments) => (arguments, Some(text.clone())),
+            Err(_) => (JsonValue::String(text.clone()), None),
+        },
         Some(arguments @ JsonValue::Object(_)) => (arguments.clone(), None),
         _ => return Err(format!("the call to '{name}' needs 'function.arguments' as a JSON string")),
     };
@@ -310,6 +330,18 @@ mod tests {
 
     fn with(fields: &str) -> Parsed<CompletionRequest> {
         parse(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{fields}}}"#))
+    }
+
+    #[test]
+    fn a_call_that_was_cut_does_not_lock_the_chat() {
+        for cut in ["", r#"{\"city\": \"Par"#, "{} trailing"] {
+            let call = format!(r#"{{"id":"c","type":"function","function":{{"name":"f","arguments":"{cut}"}}}}"#);
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","tool_calls":[{call}]}}]}}"#);
+            let call = parse(&body).unwrap().messages[1].tool_calls[0].clone();
+            let text = parse_json(&format!("\"{cut}\"")).unwrap();
+            let expected = if cut.is_empty() { JsonValue::Object(JsonObject::default()) } else { text };
+            assert_eq!((call.arguments, call.written), (expected, None), "{cut}");
+        }
     }
 
     #[test]
@@ -423,6 +455,9 @@ mod tests {
             (r#","parallel_tool_calls":1"#.to_string(), "'parallel_tool_calls' must be a boolean"),
             (r#","chat_template_kwargs":{"x":1}"#.to_string(), "key 'x'"),
             (r#","max_completion_tokens":0"#.to_string(), "'max_completion_tokens' must be a positive"),
+            (r#","top_p":0.0"#.to_string(), "'top_p'"),
+            (r#","top_p":-0.1"#.to_string(), "'top_p'"),
+            (r#","top_p":1.1"#.to_string(), "'top_p'"),
         ] {
             let reason = with(&fields).expect_err(&fields);
             assert!(reason.contains(expected), "{fields}: {reason}");

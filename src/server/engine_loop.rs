@@ -5,6 +5,7 @@
 //! Each sampled token is streamed to its client as soon as it exists.
 
 mod budget;
+mod drafting;
 mod failure;
 #[cfg(test)]
 mod failure_tests;
@@ -29,18 +30,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::error::Result;
 use crate::grammar::{Constraint, GrammarCache};
 use crate::kv_cache::{KV_BLOCK_SIZE, PagedKvManager};
-use crate::model::dflash::DraftBlock;
+use crate::model::dflash::{DraftAsk, DraftBlock};
 use crate::model::forward::{BatchRow, InferenceEngine, RowOutput};
-use crate::model::scratch::{MAX_BATCH_ROWS, MAX_LOGIT_ROWS};
 use crate::prefix_store::{KvBlockIo, NoPrompts, Released, SavedPrompts};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::scheduler::{AdmissionDecision, BatcherStats, ContinuousBatcher, RequestId, StepPlan};
 use crate::server::chat::{THINK_OPEN, ends_in_open_thinking};
 use crate::server::http::{
-    CompletionRequest, EngineCommand, HealthSnapshot, ModelEntry, RejectInfo, StreamEvent,
+    CompletionRequest, EngineCommand, HealthSnapshot, ModelEntry, RejectInfo, SharedState, StreamEvent,
 };
 use crate::server::prompt::{count_prompt, fit_prompt};
-use crate::speculative::{DraftConfig, PassCosts, PassSize, RoundLimits, Speculator};
+use crate::speculative::{DraftConfig, PassCosts, PassSize, Speculator};
 use crate::tokenizer::{TextStream, Tokenizer};
 use next_turn::NextTurn;
 use pace::Pace;
@@ -60,7 +60,6 @@ pub const STATUS_SLOW: &str = "slow";
 const WAITS_BEFORE_A_TURN: usize = 8;
 const MAX_COMMANDS_PER_STEP: usize = 32;
 const MIN_PREFILL_SAMPLE_ROWS: usize = 64;
-const MOST_USERS_WHO_ALL_DRAFT: usize = 2;
 
 /// What the serving loop needs from a model. `InferenceEngine` implements it, and tests use a
 /// fake so the scheduling can be exercised without a GPU.
@@ -88,8 +87,17 @@ pub trait StepEngine {
     fn draft_block(&mut self, _seq: u64, _token: u32, _pos: usize) -> Result<Option<DraftBlock>> {
         Ok(None)
     }
+    fn draft_blocks(&mut self, asks: &[DraftAsk]) -> Vec<Result<Option<DraftBlock>>> {
+        asks.iter().map(|ask| self.draft_block(ask.seq, ask.token, ask.pos)).collect()
+    }
+    fn most_users_in_a_draft_pass(&self) -> usize {
+        1
+    }
     fn pass_costs(&self) -> PassCosts {
         PassCosts::new(self.is_hybrid())
+    }
+    fn last_step_captured(&self) -> bool {
+        false
     }
 }
 
@@ -114,8 +122,20 @@ impl StepEngine for InferenceEngine {
         self.try_draft_block(seq, token, pos)
     }
 
+    fn draft_blocks(&mut self, asks: &[DraftAsk]) -> Vec<Result<Option<DraftBlock>>> {
+        self.try_draft_blocks(asks)
+    }
+
+    fn most_users_in_a_draft_pass(&self) -> usize {
+        InferenceEngine::most_users_in_a_draft_pass(self)
+    }
+
     fn pass_costs(&self) -> PassCosts {
         InferenceEngine::pass_costs(self)
+    }
+
+    fn last_step_captured(&self) -> bool {
+        InferenceEngine::last_step_captured(self)
     }
 
     fn forward_rows(&mut self, rows: &[BatchRow]) -> Result<()> {
@@ -178,6 +198,7 @@ pub struct LoopCounters {
     pub drafted_rows: u64,
     pub accepted_rows: u64,
     pub failed_drafts: u64,
+    pub grammar_waits: u64,
     pub ahead_rows: u64,
     pub ahead_us: u64,
     pub peak_batch_seqs: usize,
@@ -196,6 +217,7 @@ pub struct ServeLoop<E: StepEngine, K = NoPrompts> {
     released: VecDeque<Released<EngineCommand>>,
     next_turns: VecDeque<NextTurn>,
     pace: Pace,
+    shared: Option<SharedState>,
 }
 
 impl<E: StepEngine> ServeLoop<E> {
@@ -213,6 +235,7 @@ impl<E: StepEngine> ServeLoop<E> {
             keeper: None,
             released: VecDeque::new(),
             next_turns: VecDeque::new(),
+            shared: None,
         }
     }
 
@@ -230,11 +253,28 @@ impl<E: StepEngine> ServeLoop<E> {
             released: self.released,
             next_turns: self.next_turns,
             pace: self.pace,
+            shared: self.shared,
         }
     }
 }
 
 impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
+    pub fn with_shared(mut self, shared: SharedState) -> Self {
+        shared.set_models(vec![ModelEntry {
+            id: self.config.model_id.clone(),
+            owned_by: "tandem".to_string(),
+        }]);
+        shared.set_health(self.health());
+        self.shared = Some(shared);
+        self
+    }
+
+    fn publish_health(&self) {
+        if let Some(shared) = &self.shared {
+            shared.set_health(self.health());
+        }
+    }
+
     pub fn keeper(&self) -> Option<&K> {
         self.keeper.as_ref()
     }
@@ -256,8 +296,11 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
     }
 
     pub fn run(&mut self, cmd_rx: &mpsc::Receiver<EngineCommand>) -> Result<()> {
+        let mut keep_awake = KeepAwake::default();
+        self.publish_health();
         while !self.shutdown {
             let has_work = self.keeper.as_ref().is_some_and(K::has_work) || !self.next_turns.is_empty();
+            keep_awake.set_active(!self.is_idle() || has_work);
             if self.is_idle() && !has_work {
                 match cmd_rx.recv_timeout(self.config.idle_poll) {
                     Ok(cmd) => self.handle_command(cmd),
@@ -268,16 +311,24 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
             if self.drain_commands(cmd_rx) || self.shutdown {
                 break;
             }
+            keep_awake.set_active(!self.is_idle() || self.keeper.as_ref().is_some_and(K::has_work));
             self.tend_saved_prompts();
             self.step();
             if let Some(cause) = self.engine.failure().map(str::to_string) {
+                if let Some(shared) = &self.shared {
+                    shared.set_health(HealthSnapshot { status: "failed".to_string(), ..self.health() });
+                }
                 return Err(self.end_after(cause, cmd_rx));
             }
         }
+        keep_awake.set_active(false);
         if let Some(keeper) = &mut self.keeper {
             keeper.close(&mut self.engine, &self.batcher);
         }
         self.release_all();
+        if let Some(shared) = &self.shared {
+            shared.set_health(HealthSnapshot { status: "stopped".to_string(), ..self.health() });
+        }
         Ok(())
     }
 
@@ -338,12 +389,16 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
     /// Frees a cancelled request's KV immediately, so the next step can use it.
     fn cancel(&mut self, req_id: u64) {
         self.sessions.remove(&req_id);
+        if let Some(shared) = &self.shared {
+            shared.remove_prompt_tokens(req_id);
+        }
         self.batcher.cancel(RequestId(req_id), self.engine.kv_mut());
     }
 
     pub fn health(&self) -> HealthSnapshot {
         let kv = self.engine.kv();
         let total_blocks = kv.total_blocks().max(1);
+        let keeper = self.keeper.as_ref().and_then(K::counters).unwrap_or_default();
         HealthSnapshot {
             status: if self.pace.is_slow() { STATUS_SLOW } else { STATUS_OK }.to_string(),
             slowdown: self.pace.slowdown(),
@@ -358,6 +413,16 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
             step_us: self.counters.step_us,
             peak_batch_seqs: self.counters.peak_batch_seqs,
             preemptions: self.batcher.stats().preemptions,
+            drafted_rows: self.counters.drafted_rows,
+            accepted_rows: self.counters.accepted_rows,
+            failed_drafts: self.counters.failed_drafts,
+            grammar_waits: self.counters.grammar_waits,
+            prompt_restored_blocks: keeper.restored_blocks,
+            prompt_saved_blocks: keeper.saved_blocks,
+            prompt_refused_files: keeper.refused_files,
+            prompt_files_of_other_settings: keeper.files_of_other_settings,
+            prompt_failed_writes: keeper.failed_writes,
+            prompt_failed_deletes: keeper.failed_deletes,
         }
     }
 
@@ -394,6 +459,7 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         let thinks = request.prompt.is_none() && request.thinks_first(tokenizer);
         let budget = thinks.then(|| ThinkingBudget::new(tokenizer, owes_think_open, max_tokens)).flatten();
         self.next_turns.retain(|turn| !turn.is_continued_by(&request));
+        let prompt_tokens = tokens.len();
         self.sessions.insert(
             req_id.0,
             Session {
@@ -401,7 +467,7 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
                 budget,
                 text: TextStream::new(),
                 stops: StopTexts::new(request.chat.stop.clone()).starting_in_thought(owes_think_open),
-                prompt_tokens: tokens.len(),
+                prompt_tokens,
                 history: tokens,
                 completion_tokens: 0,
                 max_tokens,
@@ -412,6 +478,9 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
                 asked: (request.prompt.is_none() && !self.engine.is_hybrid()).then_some(request),
             },
         );
+        if let Some(shared) = &self.shared {
+            shared.record_prompt_tokens(req_id.0, prompt_tokens);
+        }
         Ok(req_id.0)
     }
 
@@ -452,13 +521,14 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         }
 
         self.grow_ahead();
-        let plan = self.batcher.step_plan(self.engine.kv_mut());
+        let mut plan = self.batcher.step_plan(self.engine.kv_mut());
         for failed in &plan.failed {
             self.send_error(failed.req_id, &failed.reason);
         }
         if plan.is_empty() {
             self.end_requests_that_cannot_grow();
             self.read_ahead();
+            self.publish_health();
             return;
         }
 
@@ -466,9 +536,11 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
             Ok(drafts) => drafts,
             Err(err) => {
                 self.fail_batch(&plan, &err.to_string());
+                self.publish_health();
                 return;
             }
         };
+        self.batcher.make_room_for_drafts(&mut plan, drafts.iter().map(Vec::len).sum());
         let (rows, runs) = build_rows(&plan, drafts, |req_id| {
             self.sessions
                 .get(&req_id.0)
@@ -480,62 +552,35 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         self.counters.forward_us += started.elapsed().as_micros() as u64;
         if let Err(err) = forward_result {
             self.fail_batch(&plan, &err.to_string());
+            self.publish_health();
             return;
         }
         let forward_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-        // Publish prefix blocks before recording tokens, because a request whose last token
-        // lands on this step releases its blocks inside `record_token`.
+        // Intermediate chunks never include `seq_len - 1`, so they are safe to publish immediately.
         for item in &plan.prefill {
-            let filled = item.start_pos + item.tokens.len();
-            self.batcher.commit_prefix(item.req_id, filled, self.engine.kv_mut());
+            if !item.is_final_chunk {
+                let filled = item.start_pos + item.tokens.len();
+                self.batcher.commit_prefix(item.req_id, filled, self.engine.kv_mut());
+            }
         }
         let sampled = self.sample_runs(&runs);
+        // Publish final-chunk prefix blocks before `record_token` can release them, but keep the
+        // block covering `seq_len - 1` unpublished if grammar step budget deferred sampling so a
+        // subsequent re-prefill of `seq_len - 1` cannot overwrite a shared block.
+        for item in &plan.prefill {
+            if item.is_final_chunk
+                && let Some(session) = self.sessions.get(&item.req_id.0)
+            {
+                let filled = item.start_pos + item.tokens.len();
+                let upto = if session.waits > 0 { filled.saturating_sub(1) } else { filled };
+                self.batcher.commit_prefix(item.req_id, upto, self.engine.kv_mut());
+            }
+        }
         self.observe_timing(&plan, &runs, forward_ms, sampled.len());
         self.record_and_stream(sampled);
         self.counters.step_us += step_at.elapsed().as_micros() as u64;
-    }
-
-    fn draft_ahead(&mut self, plan: &StepPlan) -> Result<Vec<Vec<u32>>> {
-        let finishing = plan.prefill.iter().filter(|item| item.is_final_chunk).count();
-        let mut room = (MAX_LOGIT_ROWS - finishing.min(MAX_LOGIT_ROWS))
-            .saturating_sub(plan.decode.len())
-            .min(MAX_BATCH_ROWS.saturating_sub(plan.row_count()));
-        let mut other_rows = plan.decode.len().saturating_sub(1);
-        let counts_guesses = plan.decode.len() > MOST_USERS_WHO_ALL_DRAFT;
-        let tokens: usize = plan.decode.iter().map(|item| item.pos + 1).sum();
-        let mut drafts = Vec::with_capacity(plan.decode.len());
-        for item in &plan.decode {
-            let Some(session) = self.sessions.get_mut(&item.req_id.0) else {
-                drafts.push(Vec::new());
-                continue;
-            };
-            let budget = if session.waits > 0 { 0 } else { room }
-                .min(session.max_tokens.saturating_sub(session.completion_tokens + 1))
-                .min(self.config.max_context.saturating_sub(session.history.len()));
-            let limits = RoundLimits { budget, other_rows, other_tokens: tokens - (item.pos + 1) };
-            let costs = self.engine.pass_costs();
-            let (engine, failed_drafts) = (&mut self.engine, &mut self.counters.failed_drafts);
-            let mut draft = session.drafter.propose(&session.history, limits, &costs, || {
-                let block = engine.draft_block(item.req_id.0, item.last_token, item.pos);
-                Ok(block.unwrap_or_else(|err| {
-                    if *failed_drafts == 0 {
-                        eprintln!("[tandem] the draft model failed, so this step runs without it: {err}");
-                    }
-                    *failed_drafts += 1;
-                    None
-                }))
-            })?;
-            let kv = self.engine.kv_mut();
-            let fits = (0..draft.len())
-                .take_while(|i| kv.append_token_slot(item.req_id.0, item.pos + 2 + i).is_ok())
-                .count();
-            draft.truncate(fits);
-            room -= draft.len();
-            other_rows += if counts_guesses { draft.len() } else { 0 };
-            drafts.push(draft);
-        }
-        Ok(drafts)
+        self.publish_health();
     }
 
     fn sample_runs(&mut self, runs: &[OutputRun]) -> Vec<Sampled> {
@@ -556,6 +601,9 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         for (turn, first_row, run) in order {
             if let Some(session) = sessions.get_mut(&run.req_id.0) {
                 let waits = turn.is_some() && grammars.is_step_spent();
+                if waits {
+                    counters.grammar_waits += 1;
+                }
                 session.waits = if waits { session.waits + 1 } else { 0 };
                 let sampled = match waits {
                     true if run.draft.is_empty() => Ok(Vec::new()),
@@ -581,6 +629,9 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         let Some(session) = self.sessions.remove(&req_id.0) else {
             return;
         };
+        if let Some(shared) = &self.shared {
+            shared.remove_prompt_tokens(req_id.0);
+        }
         let _ = session.events_tx.send(match is_costly {
             true => StreamEvent::Invalid { reason: message },
             false => StreamEvent::Error { message },
@@ -642,6 +693,9 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
         let Some(mut session) = self.sessions.remove(&req_id.0) else {
             return;
         };
+        if let Some(shared) = &self.shared {
+            shared.remove_prompt_tokens(req_id.0);
+        }
         // Stopping part-way through a multi-byte character leaves bytes in the stream. Flushing
         // turns them into a replacement character, so the client sees every byte the model made.
         let tail = session.text.finish();
@@ -700,6 +754,9 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
 
     /// Feeds the admission estimates from steps that measured one thing only.
     fn observe_timing(&mut self, plan: &StepPlan, runs: &[OutputRun], elapsed_ms: f64, new_tokens: usize) {
+        if self.engine.last_step_captured() || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+            return;
+        }
         let admission = self.batcher.admission_mut();
         if plan.prefill.is_empty() {
             let lengths = || plan.decode.iter().zip(runs).map(|(item, run)| (item.pos + 1, run.draft.len()));
@@ -796,3 +853,43 @@ fn splitmix64(mut x: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
+
+#[derive(Default)]
+struct KeepAwake {
+    active: bool,
+}
+
+impl KeepAwake {
+    fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        set_execution_state(active);
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        if self.active {
+            set_execution_state(false);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_execution_state(keep_awake: bool) {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    let flags = if keep_awake { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+    unsafe {
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_execution_state(_keep_awake: bool) {}

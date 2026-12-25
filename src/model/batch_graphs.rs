@@ -36,6 +36,7 @@ pub(super) struct BatchGraphs {
 
 impl BatchGraphs {
     /// Launches the graph of `shape`, capturing it from `record` if there is none.
+    /// Returns `true` if a new graph was captured for this launch, or `false` on a replay.
     ///
     /// # Safety
     /// `record` must launch the same kernels with the same arguments every time it gets `shape`.
@@ -46,10 +47,10 @@ impl BatchGraphs {
         stream: &CudaStream,
         shape: BatchShape,
         record: impl FnOnce(&CudaStream) -> Result<()>,
-    ) -> Result<()> {
-        let entry = match self.graphs.iter().position(|(s, _)| *s == shape) {
-            Some(index) => self.graphs.remove(index),
-            None => (shape, stream.capture(record)?),
+    ) -> Result<bool> {
+        let (entry, captured) = match self.graphs.iter().position(|(s, _)| *s == shape) {
+            Some(index) => (self.graphs.remove(index), false),
+            None => ((shape, stream.capture(record)?), true),
         };
         if self.graphs.len() == MAX_GRAPHS {
             self.graphs.remove(0);
@@ -57,6 +58,6 @@ impl BatchGraphs {
         // SAFETY: the caller keeps the buffers and modules alive.
         let launched = unsafe { entry.1.launch(stream) };
         self.graphs.push(entry);
-        launched
+        launched.map(|()| captured)
     }
 }

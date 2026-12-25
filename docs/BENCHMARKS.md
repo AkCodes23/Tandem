@@ -1,8 +1,8 @@
 # Benchmarks
 
-This page compares TANDEM with llama.cpp on one laptop, with the same model files. All runs are from 22 to 24 December 2026. Sections marked *0.1.0* were measured with that version and not repeated. The samples are small, so treat differences of a few percent as noise. In most tables the better result is bold.
+This page compares TANDEM with llama.cpp on one laptop, with the same model files. Version 0.2.1 adds clock-gated measurements below; historical tables are from 22 to 24 December 2026 for versions 0.1.0 and 0.2.0. Sections marked *0.1.0* were measured with that version and not repeated. The samples are small, so treat differences of a few percent as noise. In most tables the better result is bold.
 
-[Test machine](#test-machine) · [Rules](#rules) · [Version 0.2.0](#version-020-against-010) · [One user](#one-user) · [Many users](#many-users) · [Waiting](#waiting) · [Long prompts](#long-prompts) · [Models that do not fit](#models-that-do-not-fit) · [Accuracy](#accuracy) · [After idle time](#after-idle-time) · [What was not measured](#what-was-not-measured)
+[Test machine](#test-machine) · [Rules](#rules) · [Version 0.2.1](#version-021) · [Version 0.2.0](#version-020-against-010) · [One user](#one-user) · [Many users](#many-users) · [Waiting](#waiting) · [Long prompts](#long-prompts) · [Models that do not fit](#models-that-do-not-fit) · [Accuracy](#accuracy) · [After idle time](#after-idle-time) · [What was not measured](#what-was-not-measured)
 
 ## Test machine
 
@@ -13,13 +13,13 @@ This page compares TANDEM with llama.cpp on one laptop, with the same model file
 
 | Part | Value | Measured |
 | --- | --- | --- |
-| GPU | RTX 5050 Laptop, 8 GB GDDR7, CUDA driver 13.3 | 341 to 346 GB/s from its memory, about 1,000 GB/s from its 32 MB cache |
-| CPU | Ryzen 9 8940HX, 16 cores, AVX-512 | 48 GB/s from memory with 16 threads |
+| GPU | RTX 5050 Laptop, 8 GB GDDR7, CUDA driver 13.3 | 341 to 346 GB/s from its memory, about 1,000 GB/s from its 32 MB L2 cache |
+| CPU | Ryzen 9 8940HX, 16 cores, AVX-512 | 48 GB/s from DDR5 memory with 16 threads |
 | Link between them | PCIe 4.0 x8 | 14.2 GB/s each way |
 | Main memory | 16 GB DDR5-5200 | |
 | System | Windows 11, plugged in | |
 
-For one user, speed is limited by how fast the weights can be read. Without drafting, every token needs one pass, and a pass reads nearly all weights once.
+For one user, speed is limited by how fast weights are read. Without drafting, every token needs one pass, and a pass reads nearly all weights once. Results also depend on the laptop's shared CPU and GPU power limit, L2 cache residency, DDR5 memory bandwidth when layers spill to CPU, and PCIe 4.0 x8 transfer rate when moving layers or activations across the link.
 
 ## Rules
 
@@ -39,6 +39,48 @@ For one user, speed is limited by how fast the weights can be read. Without draf
 - **Temperature** is 0 unless stated.
 - **Slots.** A slot is one user that the server works for at the same time.
 - **Repeating the tests.** The scripts and texts of these tests are not in the repository, so you cannot repeat them exactly. The repository has [smaller test scripts](GETTING_STARTED.md#benchmarks).
+
+## Version 0.2.1
+
+Measured on 25 December 2026 with a 250 ms `nvidia-smi` clock monitor (`valid=True`, `0.0%` slow samples, `0` errors across every run). Qwen3-8B rows ran with `/no_think`, `temperature=0`, and a `Q8_0` KV cache beside DFlash2. `llama.cpp b13581` used `--spec-draft-n-max 15` for 1 user and `7` for 4 users. Cells show median tok/s with min-max range.
+
+**3-way baseline (`v0.2.0` vs `v0.2.1` before tuning vs `llama.cpp b13581`)**
+
+| Suite | Task | `v0.2.0` | `v0.2.1` before tuning | `llama.cpp b13581` | `v0.2.1` vs `llama` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8B + DFlash2, 1u, `ctx=8192`, `n=3` | chat | 137.18 (136.09-137.67) | **137.51** (136.60-137.69) | 107.21 (105.26-108.26) | +28.3% |
+| 8B + DFlash2, 1u, `ctx=8192`, `n=3` | reason | 349.53 (341.85-350.50) | **351.61** (350.56-352.46) | 276.40 (268.18-278.85) | +27.2% |
+| 8B + DFlash2, 1u, `ctx=8192`, `n=3` | code | 213.33 (213.00-213.52) | **214.04** (213.96-214.06) | 165.42 (165.04-169.14) | +29.4% |
+| 8B + DFlash2, 1u, `ctx=8192`, `n=3` | edit | 464.93 (417.54-489.29) | **498.32** (484.33-498.66) | 338.84 (337.16-340.27) | +47.1% |
+| 8B + DFlash2, 1u, `ctx=8192`, `n=3` | summary | 181.56 (181.16-185.51) | **180.60** (179.93-184.64) | 146.42 (146.28-148.32) | +23.3% |
+| 8B + DFlash2, 4u, `ctx=8192`, `n=3` | chat | 236.01 (231.09-241.06) | **350.80** (350.50-352.22) | 237.13 (222.40-237.51) | +47.9% |
+| 8B + DFlash2, 4u, `ctx=8192`, `n=3` | reason | 357.27 (351.45-360.67) | **509.71** (508.68-528.52) | 385.32 (378.12-388.83) | +32.3% |
+| 8B + DFlash2, 4u, `ctx=8192`, `n=3` | code | 283.31 (272.50-283.64) | **419.44** (418.23-421.16) | 315.42 (302.80-318.58) | +33.0% |
+| 8B + DFlash2, 4u, `ctx=8192`, `n=3` | edit | 257.58 (256.85-270.05) | **291.55** (289.61-292.32) | 243.31 (242.00-245.28) | +19.8% |
+| 8B + DFlash2, 4u, `ctx=8192`, `n=3` | summary | 158.73 (156.42-159.41) | **185.62** (184.10-188.33) | 158.45 (158.43-158.85) | +17.1% |
+| 3B plain, 16u, `ctx=4096`, `n=3` | agg tok/s | 1,898.66 (1,888.06-1,906.74) | **1,891.91** (1,863.92-1,908.64) | 1,260.92 (1,257.99-1,269.34) | +50.0% |
+
+**Optimization A/B (before vs after tuning, `n=2`, `0.0%` slow, `0` errors)**
+
+| Suite | Metric | Before tuning | After tuning | Delta | Parity |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8B + DFlash2, 1u | chat | 137.72 (137.59-137.85) | **139.33** (139.13-139.54) | +1.17% | 16/16 |
+| 8B + DFlash2, 1u | reason | 350.74 (350.31-351.16) | **355.12** (354.85-355.38) | +1.25% | 16/16 |
+| 8B + DFlash2, 1u | code | 213.72 (213.66-213.79) | **216.63** (216.63-216.63) | +1.36% | 16/16 |
+| 8B + DFlash2, 1u | edit | 490.86 (481.11-500.61) | **516.33** (505.33-527.32) | +5.19% | 16/16 |
+| 8B + DFlash2, 1u | summary | 180.67 (180.51-180.83) | **184.46** (180.29-188.63) | +2.10% | 16/16 |
+| 8B + DFlash2, 1u | med_ctx (`inp=519`) | 162.29 (161.84-162.74) | **163.86** (163.80-163.92) | +0.97% | 16/16 |
+| 8B + DFlash2, 4u | chat | 354.96 (354.93-354.98) | **357.13** (356.75-357.52) | +0.61% | 18/20 |
+| 8B + DFlash2, 4u | reason | 533.40 (532.76-534.05) | **533.74** (529.74-537.73) | +0.06% | 18/20 |
+| 8B + DFlash2, 4u | code | **436.15** (430.96-441.35) | 432.63 (431.93-433.34) | -0.81% | 18/20 |
+| 8B + DFlash2, 4u | edit | 304.04 (303.10-304.98) | 303.81 (301.64-305.99) | -0.08% | 18/20 |
+| 8B + DFlash2, 4u | summary | 192.74 (190.54-194.93) | **194.14** (192.13-196.15) | +0.73% | 18/20 |
+| 3B plain, 16u | agg tok/s | 1,868.21 (1,836.23-1,900.19) | **1,908.45** (1,878.75-1,938.15) | +2.15% | 16/16 |
+
+Notes:
+- Arena VRAM dropped `22.90 MiB` on Qwen3-8B plus DFlash2 (`5,338.24` to `5,315.34 MiB`) and `35.20 MiB` on Qwen2.5-3B (`2,217.09` to `2,181.89 MiB`).
+- In 4-user shared drafting, `nvidia-smi` reports `SW_POWER_CAP (0x4)` at 103-110 W and shifts GDDR7 from `P2 (11,001 MHz)` to `P4 (9,001 MHz)` while holding SM clocks near 2,677-2,700 MHz.
+- `18/20` parity on 4-user `summary` stems from `PagedGqaSplit::launch` using 5 splits for 1 active user versus 1 split for 4 active users on a near-tie logit; identical 4-user concurrent runs are `4/4` deterministic.
 
 ## Version 0.2.0 against 0.1.0
 
@@ -72,7 +114,7 @@ The three programs took turns on 24 December with the same prompts. In the rows 
 
 ### With a drafter, one to four users
 
-Qwen3-8B with its drafter, tokens per second for all users together. The GPU was warm, and the clocks were recorded. Each program ran on two servers. The tables show averages. Values within 2% of the best are bold.
+Qwen3-8B with its drafter, tokens per second for all users together. The GPU was warm, and the clocks were recorded. Each program ran on two servers. Thinking was off (`/no_think`), including on reasoning texts. The tables show averages. Values within 2% of the best are bold.
 
 **One user,** six texts per task, answers of up to 320 tokens
 
@@ -110,7 +152,7 @@ Qwen3-8B with its drafter, tokens per second for all users together. The GPU was
 | llama.cpp, up to 15 drafted tokens | 176 | 500 | 379 | 269 | 202 |
 | llama.cpp, up to 7 drafted tokens | **258** | **544** | **478** | 340 | **232** |
 
-With two different texts TANDEM 0.2.0 is 7 to 24% faster than llama.cpp in reasoning, code, edits and summaries, and the two are level in chat. With four users TANDEM 0.2.0 is 14% faster than llama.cpp in edits and 7 to 21% slower in chat, reasoning, code and summaries. TANDEM runs its drafter for one user after another. A shared pass of the drafter for all users is planned. In edits for four users 0.2.0 is 8% slower than 0.1.0.
+With two different texts TANDEM 0.2.0 is 7 to 24% faster than llama.cpp in reasoning, code, edits and summaries, and the two are level in chat. With four users TANDEM 0.2.0 is 14% faster than llama.cpp in edits and 7 to 21% slower in chat, reasoning, code and summaries. In the 0.2.0 runs above, TANDEM ran its drafter for one user after another. Version 0.2.1 adds shared drafter passes for up to eight users (`src/speculative/together.rs`) and prompt-chunk draft room (`src/scheduler/batcher/draft_room.rs`), and multi-round reruns for 0.2.1 are pending. In edits for four users 0.2.0 is 8% slower than 0.1.0.
 
 The two rounds can differ. For two users who send the same chat text, llama.cpp with the limit of 7 got 220 and 146 tokens per second, and TANDEM 0.2.0 got 224 and 220. For two users with different texts, TANDEM's summaries were 14% faster in one round and level in the other, 216 against 189 and 196 against 198.
 
@@ -137,7 +179,7 @@ The CPU part of a pass became faster, which helps when several users are active.
   <img src="images/one-user-light.svg" alt="Bar chart of tokens per second for one user on five tasks. TANDEM leads by 6 to 23 percent on Qwen3-8B and by 24 to 127 percent on Qwen2.5-3B." width="880">
 </picture>
 
-The tables show tokens per second after the first token. Each task has six texts with answers of up to 320 tokens, run in two rounds with a context of 4,096 tokens. This run was earlier than the one [above](#with-a-drafter-one-to-four-users) and has no 0.1.0, so the values differ a little. In an edit the model returns given code with a small change, so most of the answer repeats the prompt. Thinking was turned off on Qwen3-8B, also for the reasoning texts.
+The tables show tokens per second after the first token. Each task has six texts with answers of up to 320 tokens, run in two rounds with a context of 4,096 tokens. This run was earlier than the one [above](#with-a-drafter-one-to-four-users) and has no 0.1.0, so the values differ a little. In an edit the model returns given code with a small change, so most of the answer repeats the prompt. Thinking was turned off on Qwen3-8B (`/no_think`), including for the reasoning texts.
 
 **Qwen3-8B Q4_K_M with the DFlash2 drafter**
 
@@ -455,7 +497,9 @@ Without drafting, TANDEM writes 111 tokens per second on Qwen2.5-3B after 15 idl
 ## What was not measured
 
 - Any other computer, GPU or driver.
-- Running on battery.
+- Version 0.2.1 multi-round throughput and latency benchmarks with shared drafter passes (`src/speculative/together.rs`) and prompt-chunk draft room (`src/scheduler/batcher/draft_room.rs`).
+- Equal-cache comparisons for drafter KV persistence (`prefix_store`) on multi-turn chats.
+- Running on battery or under explicit power-limit sweeps.
 - Version 0.2.0 at temperature 0.7, after idle time, in chats with several turns and with prompts over 2,500 tokens.
 - Long tasks with agent programs.
 - Other engines such as vLLM, TensorRT-LLM or ExLlama.

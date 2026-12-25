@@ -1,8 +1,7 @@
 use std::ffi::c_void;
 use std::hint;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle, Thread};
 
@@ -14,6 +13,15 @@ pub const DEFAULT_PHYSICAL_CORES: usize = 16;
 
 /// Spins before parking to avoid wake/sleep overhead across consecutive transformer layers.
 const SPIN_ITERS_BEFORE_PARK: usize = 20_000;
+
+/// Short caller spin before sleeping on the completion condvar so waiting does not steal GPU TDP.
+const CALLER_SPIN_ITERS: usize = 4_000;
+
+/// Target dynamic chunks per active worker when claiming rows atomically.
+const TARGET_CHUNKS_PER_WORKER: usize = 4;
+
+/// Upper bound on rows claimed in one atomic increment so a preempted core delays at most one small slice.
+const MAX_DYNAMIC_CHUNK_ROWS: usize = 16;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -81,15 +89,14 @@ fn pin_current_thread_to_logical_cpu(_logical_cpu: usize) -> bool {
     false
 }
 
-/// Contiguous row partition so CCD0 workers receive `[0..N/2)` and CCD1 receives `[N/2..N)`.
-pub(crate) fn partition_rows(total_rows: usize, active_workers: usize, worker_id: usize) -> (usize, usize) {
-    debug_assert!(active_workers > 0);
-    debug_assert!(worker_id < active_workers);
-    let base = total_rows / active_workers;
-    let rem = total_rows % active_workers;
-    let start = worker_id * base + worker_id.min(rem);
-    let len = base + usize::from(worker_id < rem);
-    (start, start + len)
+/// Computes a small dynamic row chunk size so workers claim work incrementally via `fetch_add`
+/// and one OS-preempted core cannot stall the rest of the pool on a large static share.
+pub(crate) fn dynamic_chunk_rows(total_rows: usize, active_workers: usize) -> usize {
+    if total_rows == 0 || active_workers == 0 {
+        return 1;
+    }
+    let target = total_rows.div_ceil(active_workers.saturating_mul(TARGET_CHUNKS_PER_WORKER));
+    target.clamp(1, MAX_DYNAMIC_CHUNK_ROWS)
 }
 
 pub(crate) fn zigzag_index(step: usize, total: usize) -> usize {
@@ -130,8 +137,13 @@ struct PoolShared {
     dispatch: AtomicU64,
     shutdown: AtomicBool,
     done_count: AtomicUsize,
+    caller_waiting: AtomicBool,
+    done_lock: Mutex<()>,
+    done_cond: Condvar,
     panicked: AtomicBool,
     total_rows: AtomicUsize,
+    chunk_rows: AtomicUsize,
+    next_chunk: AtomicUsize,
     task_ctx: AtomicPtr<c_void>,
     task_call: AtomicPtr<c_void>,
     slots: Vec<WorkerSlot>,
@@ -152,8 +164,13 @@ impl PoolShared {
             dispatch: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             done_count: AtomicUsize::new(0),
+            caller_waiting: AtomicBool::new(false),
+            done_lock: Mutex::new(()),
+            done_cond: Condvar::new(),
             panicked: AtomicBool::new(false),
             total_rows: AtomicUsize::new(0),
+            chunk_rows: AtomicUsize::new(1),
+            next_chunk: AtomicUsize::new(0),
             task_ctx: AtomicPtr::new(std::ptr::null_mut()),
             task_call: AtomicPtr::new(std::ptr::null_mut()),
             slots,
@@ -315,8 +332,13 @@ impl CpuThreadPool {
         let call_ptr = (trampoline::<F> as TaskTrampoline) as *mut c_void;
 
         self.shared.done_count.store(0, Ordering::Relaxed);
+        self.shared.caller_waiting.store(false, Ordering::Relaxed);
         self.shared.panicked.store(false, Ordering::Relaxed);
         self.shared.total_rows.store(total_rows, Ordering::Relaxed);
+        self.shared
+            .chunk_rows
+            .store(dynamic_chunk_rows(total_rows, active), Ordering::Relaxed);
+        self.shared.next_chunk.store(0, Ordering::Relaxed);
         self.shared.task_ctx.store(ctx_ptr, Ordering::Relaxed);
         self.shared.task_call.store(call_ptr, Ordering::Relaxed);
 
@@ -342,9 +364,9 @@ impl CpuThreadPool {
         }
 
         // Wait until all active workers finish touching the stack-borrowed closure.
-        while self.shared.done_count.load(Ordering::Acquire) < active {
-            hint::spin_loop();
-        }
+        // Spin briefly for low-latency dispatches, then sleep on the condvar so idle CPU spin
+        // does not steal power budget from the GPU.
+        wait_for_completion(&self.shared, active);
 
         self.shared.task_ctx.store(std::ptr::null_mut(), Ordering::Relaxed);
         self.shared.task_call.store(std::ptr::null_mut(), Ordering::Relaxed);
@@ -438,8 +460,12 @@ fn worker_loop(worker_id: usize, shared: &PoolShared) {
         seen = dispatch;
         let active = active_workers(dispatch);
         if worker_id < active {
-            run_share(worker_id, active, shared);
-            shared.done_count.fetch_add(1, Ordering::Release);
+            run_share(worker_id, shared);
+            let finished = shared.done_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if finished == active && shared.caller_waiting.load(Ordering::SeqCst) {
+                let _guard = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                shared.done_cond.notify_all();
+            }
         }
     }
 }
@@ -470,17 +496,48 @@ fn wait_for_dispatch(worker_id: usize, shared: &PoolShared, seen: u64) -> Option
     }
 }
 
-fn run_share(worker_id: usize, active: usize, shared: &PoolShared) {
+/// Bounded short spin followed by condvar wait until all `active` workers report done.
+/// Uses SeqCst on `caller_waiting` and `done_count` (Dekker pattern) so no wakeup can be lost.
+fn wait_for_completion(shared: &PoolShared, active: usize) {
+    for _ in 0..CALLER_SPIN_ITERS {
+        if shared.done_count.load(Ordering::Acquire) >= active {
+            return;
+        }
+        hint::spin_loop();
+    }
+    let mut guard = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+    shared.caller_waiting.store(true, Ordering::SeqCst);
+    while shared.done_count.load(Ordering::SeqCst) < active {
+        guard = shared.done_cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    shared.caller_waiting.store(false, Ordering::Release);
+}
+
+fn run_share(worker_id: usize, shared: &PoolShared) {
     let total_rows = shared.total_rows.load(Ordering::Relaxed);
+    let chunk_rows = shared.chunk_rows.load(Ordering::Relaxed);
+    let num_chunks = total_rows.div_ceil(chunk_rows);
     let ctx = shared.task_ctx.load(Ordering::Relaxed);
     let call_ptr = shared.task_call.load(Ordering::Relaxed);
-    let (row_start, row_end) = partition_rows(total_rows, active, worker_id);
     // SAFETY: this worker counts towards `active`, so the caller keeps the task fields and the
     // closure behind `ctx` alive until `done_count` includes it. `call_ptr` was stored from a
     // matching TaskTrampoline.
     let call: TaskTrampoline = unsafe { std::mem::transmute(call_ptr) };
-    let result = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-        call(ctx, worker_id, row_start, row_end);
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        loop {
+            if shared.panicked.load(Ordering::Relaxed) {
+                break;
+            }
+            let chunk_idx = shared.next_chunk.fetch_add(1, Ordering::Relaxed);
+            if chunk_idx >= num_chunks {
+                break;
+            }
+            let row_start = chunk_idx * chunk_rows;
+            let row_end = row_start.saturating_add(chunk_rows).min(total_rows);
+            unsafe {
+                call(ctx, worker_id, row_start, row_end);
+            }
+        }
     }));
     if result.is_err() {
         shared.panicked.store(true, Ordering::Release);
@@ -516,15 +573,39 @@ mod tests {
     }
 
     #[test]
-    fn partitions_rows_contiguously() {
-        let mut ranges = Vec::new();
-        for w in 0..16 {
-            ranges.push(partition_rows(100, 16, w));
-        }
-        assert_eq!(ranges.first().unwrap().0, 0);
-        assert_eq!(ranges.last().unwrap().1, 100);
-        for pair in ranges.windows(2) {
-            assert_eq!(pair[0].1, pair[1].0);
+    fn dynamic_chunk_rows_is_small_and_bounded() {
+        assert_eq!(dynamic_chunk_rows(0, 16), 1);
+        assert_eq!(dynamic_chunk_rows(1, 16), 1);
+        assert_eq!(dynamic_chunk_rows(5, 5), 1);
+        assert_eq!(dynamic_chunk_rows(100, 16), 2);
+        assert_eq!(dynamic_chunk_rows(4096, 16), MAX_DYNAMIC_CHUNK_ROWS);
+        assert_eq!(dynamic_chunk_rows(100_000, 16), MAX_DYNAMIC_CHUNK_ROWS);
+    }
+
+    #[test]
+    fn dynamic_claiming_covers_every_row_exactly_once() {
+        let pool = CpuThreadPool::new(8).unwrap();
+        let row_counts = [0usize, 1, 2, 3, 7, 8, 9, 17, 100, 256, 257, 1003, 10_000, 50_003];
+        for width in [1usize, 3, 8] {
+            pool.set_width(width);
+            for &total_rows in &row_counts {
+                let hits: Vec<AtomicUsize> = (0..total_rows).map(|_| AtomicUsize::new(0)).collect();
+                pool.parallel_for_rows(total_rows, |worker_id, start, end| {
+                    assert!(worker_id < width, "worker {worker_id} exceeded width {width}");
+                    assert!(start < end, "empty chunk [{start}, {end}) for total_rows={total_rows}");
+                    assert!(end <= total_rows, "chunk end {end} > total_rows={total_rows}");
+                    for hit in &hits[start..end] {
+                        hit.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                for (row, hit) in hits.iter().enumerate() {
+                    assert_eq!(
+                        hit.load(Ordering::Relaxed),
+                        1,
+                        "width={width} total_rows={total_rows} row={row} count != 1"
+                    );
+                }
+            }
         }
     }
 
@@ -574,16 +655,22 @@ mod tests {
     #[test]
     fn a_narrowed_pool_uses_only_that_many_workers() {
         let pool = CpuThreadPool::new(8).unwrap();
-        let widest = |pool: &CpuThreadPool| {
-            let widest = AtomicUsize::new(0);
+        let check = |pool: &CpuThreadPool, used: usize| {
+            let mask = AtomicUsize::new(0);
             pool.parallel_for_rows(100, |worker, _, _| {
-                widest.fetch_max(worker + 1, Ordering::Relaxed);
+                mask.fetch_or(1usize << worker, Ordering::Relaxed);
             });
-            widest.into_inner()
+            let seen = mask.into_inner();
+            assert_ne!(seen, 0, "no worker ran");
+            assert_eq!(
+                seen & !((1usize << used) - 1),
+                0,
+                "worker >= {used} ran: mask={seen:#b}"
+            );
         };
         for (asked, used) in [(3, 3), (0, 1), (99, 8)] {
             pool.set_width(asked);
-            assert_eq!(widest(&pool), used, "asked for {asked}");
+            check(&pool, used);
         }
     }
 

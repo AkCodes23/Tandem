@@ -49,6 +49,48 @@ pub struct GrowingKv {
     ready_blocks: usize,
 }
 
+trait PieceMapper {
+    fn is_mapped(&self, index: usize) -> bool;
+    fn map_piece(&mut self, index: usize) -> Result<()>;
+    fn unmap_piece(&mut self, index: usize) -> Result<()>;
+}
+
+impl PieceMapper for AddressRange {
+    fn is_mapped(&self, index: usize) -> bool {
+        self.is_mapped(index)
+    }
+
+    fn map_piece(&mut self, index: usize) -> Result<()> {
+        self.map_piece(index)
+    }
+
+    fn unmap_piece(&mut self, index: usize) -> Result<()> {
+        self.unmap_piece(index)
+    }
+}
+
+fn map_pieces_atomic(
+    mapper: &mut impl PieceMapper,
+    pieces: impl IntoIterator<Item = usize>,
+) -> Result<()> {
+    let mut newly_mapped: Vec<usize> = Vec::new();
+    for piece in pieces {
+        let was_mapped = mapper.is_mapped(piece);
+        if let Err(err) = mapper.map_piece(piece) {
+            for mapped in newly_mapped.into_iter().rev() {
+                if let Err(rollback_err) = mapper.unmap_piece(mapped) {
+                    eprintln!("warning: failed to roll back KV piece {mapped}: {rollback_err}");
+                }
+            }
+            return Err(err);
+        }
+        if !was_mapped {
+            newly_mapped.push(piece);
+        }
+    }
+    Ok(())
+}
+
 impl GrowingKv {
     pub fn reserve(ctx: &CudaContext, planes: KvPlanes, first_blocks: usize, most_blocks: usize) -> Result<Self> {
         if most_blocks == 0 || most_blocks * planes.block_bytes > planes.stride_bytes {
@@ -72,9 +114,7 @@ impl GrowingKv {
             ));
         }
         let ready_after = self.planes.blocks_in_the_same_pieces(blocks, self.most_blocks);
-        for piece in self.planes.pieces(ready_after) {
-            self.range.get_mut().map_piece(piece)?;
-        }
+        map_pieces_atomic(self.range.get_mut(), self.planes.pieces(ready_after))?;
         self.ready_blocks = ready_after;
         Ok(())
     }
@@ -181,9 +221,47 @@ mod tests {
         kv.range.get_mut().fail_after(2);
         let reason = kv.hold(9).expect_err("must fail");
         assert!(reason.contains("holds 128 tokens and cannot grow") && reason.contains("--ctx"), "{reason}");
-        assert_eq!((kv.ready_blocks(), kv.mapped_bytes()), (8, 6 * PIECE_BYTES));
+        assert_eq!((kv.ready_blocks(), kv.mapped_bytes()), (8, 4 * PIECE_BYTES));
         assert!(kv.hold(8).is_ok(), "blocks that are ready stay usable");
         kv.hold(9).expect("the second try maps the rest");
         assert_eq!((kv.ready_blocks(), kv.mapped_bytes()), (16, 8 * PIECE_BYTES));
+    }
+
+    struct FakeMapper {
+        mapped: std::collections::BTreeSet<usize>,
+        fail_on: Option<usize>,
+    }
+
+    impl PieceMapper for FakeMapper {
+        fn is_mapped(&self, index: usize) -> bool {
+            self.mapped.contains(&index)
+        }
+
+        fn map_piece(&mut self, index: usize) -> Result<()> {
+            if self.fail_on == Some(index) {
+                return Err(TandemError::OutOfVram {
+                    requested_bytes: PIECE_BYTES,
+                    available_bytes: 0,
+                });
+            }
+            self.mapped.insert(index);
+            Ok(())
+        }
+
+        fn unmap_piece(&mut self, index: usize) -> Result<()> {
+            self.mapped.remove(&index);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mid_loop_oom_rolls_back_all_newly_mapped_pieces_without_touching_existing_ones() {
+        let mut mapper = FakeMapper {
+            mapped: [0, 3].into_iter().collect(),
+            fail_on: Some(4),
+        };
+        let err = map_pieces_atomic(&mut mapper, [0, 1, 3, 4, 5]).expect_err("mid-loop OOM");
+        assert!(matches!(err, TandemError::OutOfVram { .. }));
+        assert_eq!(mapper.mapped, [0, 3].into_iter().collect());
     }
 }

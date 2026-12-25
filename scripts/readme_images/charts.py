@@ -2,55 +2,180 @@ from .canvas import Canvas
 
 WIDTH = 880
 LABEL = 166
-OURS = ("TANDEM", "tandem", 92)
-BEST = ("llama.cpp, best setting tried", "other", 0)
+FIRST, SECOND, NOW, OTHER = range(1, 5)
+PROGRAMS = {
+    FIRST: ("TANDEM 0.1.0", "first", "soft", 400),
+    SECOND: ("TANDEM 0.2.0", "second", "soft", 400),
+    NOW: ("TANDEM 0.2.1", "tandem", "ink", 700),
+    OTHER: ("llama.cpp", "other", "soft", 400),
+}
+TWO = (NOW, OTHER)
+FOUR = (FIRST, SECOND, NOW, OTHER)
+LEGEND_STEP = 126
+DRAFTER_GROUPS = ("1 user", "2 users", "4 users", "8 users")
+LEVEL = 2
 
 
-def number(value, unit=""):
-    if 99.5 <= value < 100:
-        return f"{value:.1f}{unit}"
-    return f"{int(value + 0.5):,}{unit}"
+def shown(value, unit=""):
+    if unit == "s":
+        return f"{value / 1000:.2f} s"
+    text = f"{value:.1f}" if unit == "%" and 99.5 <= value < 100 else f"{int(value + 0.5):,}"
+    return f"{text}%" if unit == "%" else f"{text} {unit}".rstrip()
 
 
-def paired_rows(c, x, y, width, title, rows, top, label_width=88, unit=""):
-    c.text(x, y, title, 15, "ink", 600)
-    scale = (width - label_width - 62) / top
-    for index, (label, ours, theirs) in enumerate(rows):
-        row = y + 24 + index * 46
-        c.text(x, row + 20, label, 14, "soft")
-        for offset, value, fill, weight in ((0, ours, "tandem", 600), (16, theirs, "other", 400)):
-            c.bar(x + label_width, row + offset, value * scale, 14, fill)
-            c.text(x + label_width + value * scale + 7, row + offset + 12, number(value, unit), 13, "ink" if weight == 600 else "soft", weight)
+def listed(items):
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
 
-def paired_columns(c, x, base, width, height, title, rows, top, unit="", even=False):
-    c.text(x, base - height - 44, title, 15, "ink", 600)
+def change_between(ours, theirs, better):
+    return 100 * ((ours / theirs if better == "higher" else theirs / ours) - 1)
+
+
+def change(test, index, over=OTHER):
+    row = test["rows"][index]
+    return change_between(row[NOW], row[over], test["better"])
+
+
+def verdict(percent):
+    if abs(percent) <= LEVEL:
+        return "level"
+    if percent >= 100:
+        return f"{1 + percent / 100:.1f} times as fast"
+    return f"{abs(percent):.0f}% {'faster' if percent > 0 else 'slower'}"
+
+
+def described(test, programs):
+    unit = test.get("unit", "")
+    return "; ".join(f"{row[0]} {listed([shown(row[program], unit) for program in programs])}" for row in test["rows"])
+
+
+def names_of(programs):
+    return listed([PROGRAMS[program][0] for program in programs])
+
+
+def legend(c, x, y, programs):
+    c.legend(x, y, [(name, fill, LEGEND_STEP) for name, fill, _, _ in (PROGRAMS[program] for program in programs)])
+
+
+def range_mark(c, x, low, high):
+    if low - high > 5:
+        c.line(x, low, x, high, "ink", 1.5)
+        c.line(x - 5, low, x + 5, low, "ink", 1.5)
+        c.line(x - 5, high, x + 5, high, "ink", 1.5)
+
+
+def columns(c, x, base, width, height, title, test, programs, bar=34):
+    rows, unit = test["rows"], test.get("unit", "")
+    ranges = test.get("range")
+    top = 100 if unit == "%" else max(row[program] for row in rows for program in programs)
+    if title:
+        c.text(x, base - height - 40, title, 15, "ink", 600)
     c.line(x, base, x + width, base, "line", 1)
     step = width / len(rows)
-    for index, (label, ours, theirs) in enumerate(rows):
+    for index, row in enumerate(rows):
         middle = x + step * (index + 0.5)
-        c.text(middle, base + 22, label, 14, "soft", anchor="middle")
-        for left, value, fill, weight in ((middle - 25, ours, "tandem", 600), (middle + 1, theirs, "other", 400)):
-            c.column(left, base, value * height / top, 24, fill)
-            shift = -4 if fill == "tandem" else 4
-            c.text(left + 12 + shift, base - value * height / top - 8, number(value, unit), 13, "ink" if weight == 600 or even else "soft", 600 if even else weight, "middle")
+        c.text(middle, base + 22, row[0], 14, "soft", anchor="middle")
+        for place, program in enumerate(programs):
+            _, fill, ink, weight = PROGRAMS[program]
+            center = middle + (place - (len(programs) - 1) / 2) * (bar + 4)
+            peak = base - row[program] * height / top
+            c.column(center - bar / 2, base, base - peak, bar, fill)
+            if ranges:
+                low, high = (base - end * height / top for end in ranges[index][program - 1])
+                range_mark(c, center, low, high)
+                peak = min(peak, high)
+            c.text(center, peak - 8, shown(row[program], unit), 13, ink, weight, "middle")
+
+
+def task_rows(c, x, y, width, title, test, top):
+    c.text(x, y, title, 15, "ink", 600)
+    scale = (width - 88 - 62) / top
+    for index, row in enumerate(test["rows"]):
+        line = y + 24 + index * 46
+        c.text(x, line + 20, row[0], 14, "soft")
+        for offset, program in ((0, NOW), (16, OTHER)):
+            _, fill, ink, weight = PROGRAMS[program]
+            c.bar(x + 88, line + offset, row[program] * scale, 14, fill)
+            c.text(x + 88 + row[program] * scale + 7, line + offset + 12, shown(row[program]), 13, ink, weight)
+
+
+def one_user_text(data):
+    tests = data["tests"]
+    return (
+        f"Tokens per second for one user, {names_of(TWO)}. "
+        f"Qwen3-8B with a drafter: {described(tests['one_user_8b'], TWO)}. "
+        f"Qwen2.5-3B with drafts from the chat: {described(tests['one_user_3b'], TWO)}."
+    )
 
 
 def one_user(theme, data):
-    c = Canvas(theme, WIDTH, 330, "Tokens per second for one user", "TANDEM is faster than llama.cpp on all five tasks with both models.")
-    c.legend(20, 28, [OURS, BEST])
-    c.text(WIDTH - 20, 28, "tokens per second, higher is better", 14, "soft", anchor="end")
-    for index, panel in enumerate(data["one_user"]):
-        paired_rows(c, 20 + index * 440, 66, 400, panel["title"], panel["rows"], 512)
+    c = Canvas(theme, WIDTH, 330, "Tokens per second for one user", one_user_text(data))
+    legend(c, 20, 28, TWO)
+    c.text(WIDTH - 20, 28, "Tokens per second, higher is better", 14, "soft", anchor="end")
+    panels = (("Qwen3-8B with a drafter", "one_user_8b"), ("Qwen2.5-3B, drafts copied from the chat", "one_user_3b"))
+    top = max(row[program] for _, name in panels for row in data["tests"][name]["rows"] for program in TWO)
+    for index, (title, name) in enumerate(panels):
+        task_rows(c, 20 + index * 440, 66, 400, title, data["tests"][name], top)
     return c.svg()
 
 
+def drafter_test(data):
+    test = data["tests"]["drafter_average"]
+    return {**test, "rows": [row for row in test["rows"] if row[0] in DRAFTER_GROUPS]}
+
+
+def users_with_drafter_text(data):
+    return (
+        "Tokens per second for all users together on Qwen3-8B with a drafter, average of five tasks. "
+        f"Values of {names_of(FOUR)}, in this order: {described(drafter_test(data), FOUR)}."
+    )
+
+
+def users_with_drafter(theme, data):
+    c = Canvas(theme, WIDTH, 340, "Several users with a drafter", users_with_drafter_text(data))
+    legend(c, 20, 28, FOUR)
+    c.text(WIDTH - 20, 28, "Qwen3-8B, higher is better", 14, "soft", anchor="end")
+    c.text(20, 60, "Tokens per second for all users together, average of five tasks", 15, "ink", 600)
+    columns(c, 20, 296, 840, 196, "", drafter_test(data), FOUR, 44)
+    return c.svg()
+
+
+def many_users_text(data):
+    tests = data["tests"]
+    return (
+        f"Values of {names_of(TWO)} on Qwen2.5-3B without drafting. "
+        f"Requests answered in time, median of {len(tests['in_time']['loads'])} loads: {described(tests['in_time'], TWO)}. "
+        f"Tokens per second for all users together: {described(tests['users_new'], TWO)}."
+    )
+
+
 def many_users(theme, data):
-    c = Canvas(theme, WIDTH, 350, "Many users at once", "At 12 requests a second TANDEM answers all of them within the time limits and llama.cpp 31 percent. With 16 users TANDEM writes 1,802 tokens per second and llama.cpp 1,200.")
-    c.legend(20, 28, [OURS, BEST])
+    tests = data["tests"]
+    c = Canvas(theme, WIDTH, 372, "Many users at once", many_users_text(data))
+    legend(c, 20, 28, TWO)
     c.text(WIDTH - 20, 28, "Qwen2.5-3B, higher is better", 14, "soft", anchor="end")
-    paired_columns(c, 20, 306, 400, 190, "Requests answered within the time limits", data["in_time"], 100, "%")
-    paired_columns(c, 460, 306, 400, 190, "Tokens per second, all users together", data["users"], 1830)
+    columns(c, 20, 306, 400, 190, "Requests answered in time", tests["in_time"], TWO, 44)
+    columns(c, 460, 306, 400, 190, "Tokens per second for all users together", tests["users_new"], TWO, 44)
+    c.text(20, 356, "Left: requests arrive at random. The thin lines show the lowest and the highest load. Right: all users start together.", 13, "soft")
+    return c.svg()
+
+
+def waiting_text(data):
+    tests = data["tests"]
+    return (
+        f"Three users receive answers while a long prompt is read. Values of {names_of(TWO)}. "
+        f"Longest pause for the three users: {described(tests['pause'], TWO)}. "
+        f"First token of the long prompt: {described(tests['long_prompt'], TWO)}."
+    )
+
+
+def waiting(theme, data):
+    tests = data["tests"]
+    c = Canvas(theme, WIDTH, 340, "How long people wait", waiting_text(data))
+    legend(c, 20, 28, TWO)
+    c.text(WIDTH - 20, 28, "Milliseconds, lower is better", 14, "soft", anchor="end")
+    columns(c, 20, 296, 400, 180, "Longest pause for three users", tests["pause"], TWO, 54)
+    columns(c, 460, 296, 400, 180, "First token of the long prompt", tests["long_prompt"], TWO, 54)
     return c.svg()
 
 
@@ -62,19 +187,19 @@ def spread_rows(c, x, y, width, title, rows, top):
         low, high = (x + 88 + value * scale for value in (min(servers), max(servers)))
         mean = sum(servers) / len(servers)
         c.text(x, row + 20, label, 14, "soft")
-        c.bar(x + 88, row, mean * scale, 14, "tandem")
+        c.bar(x + 88, row, mean * scale, 14, "first")
         c.bar(x + 88, row + 16, theirs * scale, 14, "other")
         if high - low > 6:
             c.line(low, row + 7, high, row + 7, "ink", 1.5)
             c.line(low, row + 3, low, row + 11, "ink", 1.5)
             c.line(high, row + 3, high, row + 11, "ink", 1.5)
-        c.text(max(high, x + 88 + mean * scale) + 7, row + 12, number(mean), 13, "ink", 600)
-        c.text(x + 88 + theirs * scale + 7, row + 28, number(theirs), 13, "ink", 600)
+        c.text(max(high, x + 88 + mean * scale) + 7, row + 12, shown(mean), 13, "ink", 600)
+        c.text(x + 88 + theirs * scale + 7, row + 28, shown(theirs), 13, "ink", 600)
 
 
 def after_idle(theme, data):
-    c = Canvas(theme, WIDTH, 350, "Tokens per second after 15 idle seconds", "On Qwen3-8B llama.cpp is level in chat and faster in reasoning, and TANDEM is faster in code and summary. In edit one TANDEM server was faster and one slightly slower. On Qwen2.5-3B TANDEM is faster in edit and summary and level in the rest.")
-    c.legend(20, 28, [OURS, BEST])
+    c = Canvas(theme, WIDTH, 350, "Tokens per second after 15 idle seconds, version 0.1.0", "On Qwen3-8B llama.cpp is level in chat and faster in reasoning, and TANDEM 0.1.0 is faster in code and summary. In edit one TANDEM server was faster and one slightly slower. On Qwen2.5-3B TANDEM 0.1.0 is faster in edit and summary and level in the rest.")
+    legend(c, 20, 28, (FIRST, OTHER))
     c.text(WIDTH - 20, 28, "tokens per second after 15 idle seconds, higher is better", 14, "soft", anchor="end")
     for index, panel in enumerate(data["after_idle"]):
         spread_rows(c, 20 + index * 440, 66, 400, panel["title"], panel["rows"], panel["top"])
@@ -83,106 +208,86 @@ def after_idle(theme, data):
 
 
 def long_context(theme, data):
-    c = Canvas(theme, WIDTH, 350, "Long contexts with Qwen3-8B", "Started with 24,576 or 32,768 tokens, TANDEM is faster, and in the second case it shortens the context to about 25,000. When it has to keep all 32,768 tokens, llama.cpp is about twice as fast, because it keeps all layers on the GPU.")
-    c.legend(20, 28, [OURS, ("llama.cpp, all layers on the GPU", "other", 0)])
+    c = Canvas(theme, WIDTH, 350, "Long contexts with Qwen3-8B, version 0.2.0", "Started with 24,576 or 32,768 tokens, TANDEM 0.2.0 is faster, and in the second case it shortens the context to about 25,000. When it has to keep all 32,768 tokens, llama.cpp is about twice as fast, because it keeps all layers on the GPU.")
+    legend(c, 20, 28, (SECOND, OTHER))
     c.text(WIDTH - 20, 28, "Qwen3-8B, tokens per second, higher is better", 14, "soft", anchor="end")
     for index, panel in enumerate(data["long_context"]):
-        paired_columns(c, 20 + index * 440, 290, 400, 170, panel["title"], panel["rows"], panel["top"], even=True)
+        rows = [[label, None, ours, None, theirs] for label, ours, theirs in panel["rows"]]
+        columns(c, 20 + index * 440, 290, 400, 170, panel["title"], {"rows": rows}, (SECOND, OTHER), 40)
     c.text(20, 336, "No drafting, and an 8-bit KV cache. In the middle pair TANDEM holds about 25,000 tokens and llama.cpp all 32,768.", 13, "soft")
     return c.svg()
 
 
-def named_rows(c, x, y, width, title, rows, top, unit):
-    c.text(x, y, title, 14, "ink", 600)
-    scale = (width - LABEL - 56) / top
-    for index, (label, value) in enumerate(rows):
-        row = y + 12 + index * 25
-        ours = label == "TANDEM"
-        c.text(x, row + 13, label, 14, "ink" if ours else "soft", 600 if ours else 400)
-        c.bar(x + LABEL, row + 1, value * scale, 16, "tandem" if ours else "other")
-        c.text(x + LABEL + value * scale + 7, row + 14, number(value, unit), 13, "ink" if ours else "soft", 600 if ours else 400)
+def overview_text(data):
+    parts = []
+    for group in data["overview"]:
+        said = [f"{label} {verdict(change(data['tests'][name], index))}" for label, name, index in group["rows"]]
+        parts.append(f"{group['title']}: {', '.join(said)}.")
+    return "TANDEM 0.2.1 compared with llama.cpp. " + " ".join(parts)
 
 
-def waiting(theme, data):
-    c = Canvas(theme, WIDTH, 300, "How long people wait", "The median of the longest pauses for other users is 53 milliseconds with TANDEM and 120 with llama.cpp and small batches on Qwen2.5-3B, and 123 against 257 on Qwen3-8B. The first token of a follow-up question comes after 46 to 206 milliseconds against 228 to 403.")
-    c.text(20, 28, "Median longest pause during a long prompt", 15, "ink", 600)
-    for index, group in enumerate(data["pause"]):
-        named_rows(c, 20, 62 + index * 116, 400, group["title"], group["rows"], 980, " ms")
-    c.text(460, 28, "First token of a follow-up, by time spent typing", 15, "ink", 600)
-    scale = (400 - 118 - 66) / 410
-    for index, (label, ours, theirs) in enumerate(data["follow_up"]):
-        row = 56 + index * 62
-        c.text(460, row + 20, label, 14, "soft")
-        for offset, value, fill, weight in ((0, ours, "tandem", 600), (16, theirs, "other", 400)):
-            c.bar(578, row + offset, value * scale, 14, fill)
-            c.text(578 + value * scale + 7, row + offset + 12, number(value, " ms"), 13, "ink" if weight == 600 else "soft", weight)
-    c.legend(460, 262, [OURS, ("llama.cpp", "other", 0)])
-    c.text(WIDTH - 20, 262, "Qwen3-8B, lower is better", 14, "soft", anchor="end")
-    return c.svg()
-
-
-def shown(value, unit=""):
-    if unit == "s":
-        return f"{value / 1000:.2f} s"
-    text = f"{value:.1f}" if 99.5 <= value < 100 else f"{int(value + 0.5):,}"
-    return f"{text}%" if unit == "%" else f"{text} {unit}".rstrip()
-
-
-def change(tests, name, index):
-    _, _, now, other = tests[name]["rows"][index]
-    if now is None or other is None:
-        raise ValueError(f"{name} has values that were not measured")
-    return 100 * ((now / other if tests[name]["better"] == "higher" else other / now) - 1)
-
-
-def verdict(percent):
-    if abs(percent) <= 2:
-        return "level"
-    return f"{abs(percent):.0f}% {'faster' if percent > 0 else 'slower'}"
+def overview_row(c, y, label, row, unit, percent, scale, places, zero):
+    c.text(20, y + 18, label, 14, "ink")
+    for program, x in places.items():
+        _, _, ink, weight = PROGRAMS[program]
+        c.text(x, y + 18, shown(row[program], unit), 14, ink, weight, "end")
+    length = 0 if abs(percent) <= LEVEL else percent * scale
+    if length > 0:
+        c.bar(zero, y + 6, length, 16, "tandem")
+    elif length < 0:
+        c.rect(zero + length, y + 6, -length, 16, "cpu", 4)
+    c.text(zero + max(length, 0) + 9, y + 18, verdict(percent), 14, "ink", 600)
 
 
 def overview(theme, data):
-    groups = data["overview"]
+    groups, tests = data["overview"], data["tests"]
     height = 46 + sum(42 + 28 * len(group["rows"]) for group in groups)
-    c = Canvas(theme, WIDTH, height, "How much faster TANDEM 0.2.0 is than llama.cpp", "A table of tests with the results of TANDEM 0.1.0, TANDEM 0.2.0 and llama.cpp. A blue bar shows how much faster version 0.2.0 is than llama.cpp, and an orange bar how much slower.")
-    before, now, other, zero = 382, 452, 536, 628
-    c.text(326, 28, "TANDEM", 14, "soft", anchor="end")
-    for x, label, ink, weight in ((before, "0.1.0", "soft", 400), (now, "0.2.0", "ink", 700), (other, "llama.cpp", "soft", 400)):
-        c.text(x, 28, label, 14, ink, weight, "end")
-    c.text(zero, 28, "0.2.0 against llama.cpp", 14, "ink", 700)
+    c = Canvas(theme, WIDTH, height, "How much faster TANDEM 0.2.1 is than llama.cpp", overview_text(data))
+    places, zero = {FIRST: 356, SECOND: 420, NOW: 484, OTHER: 566}, 650
+    changes = [change(tests[name], index) for group in groups for _, name, index in group["rows"]]
+    scale = min(1.05, (WIDTH - 20 - zero - 122) / max(*changes, 1))
+    scale = min(scale, (zero - places[OTHER] - 12) / max(*(-percent for percent in changes), 1))
+    c.text(places[FIRST] - 46, 28, "TANDEM", 14, "soft", anchor="end")
+    for program, x in places.items():
+        name, _, ink, weight = PROGRAMS[program]
+        c.text(x, 28, name.replace("TANDEM ", ""), 14, ink, weight, "end")
+    c.text(zero, 28, "0.2.1 against llama.cpp", 14, "ink", 700)
     y = 42
     for group in groups:
         c.rect(10, y, WIDTH - 20, 28, "card", 6)
         c.text(20, y + 19, group["title"], 14, "ink", 700)
         c.text(WIDTH - 20, y + 19, group["unit"], 13, "soft", anchor="end")
-        top, y = y + 34, y + 34
+        y += 34
+        top = y
         for label, name, index in group["rows"]:
-            values = data["tests"][name]["rows"][index][1:]
-            percent = change(data["tests"], name, index)
-            c.text(20, y + 18, label, 14, "ink")
-            for x, value, ink, weight in ((before, values[0], "soft", 400), (now, values[1], "ink", 700), (other, values[2], "soft", 400)):
-                c.text(x, y + 18, "not run" if value is None else shown(value), 14, ink, weight, "end")
-            length = abs(percent) * 1.05
-            if percent > 2:
-                c.bar(zero, y + 6, length, 16, "tandem")
-            elif percent < -2:
-                c.rect(zero - length, y + 6, length, 16, "cpu", 4)
-            c.text(zero + max(percent, 0) * 1.05 + 9, y + 18, verdict(percent), 14, "ink", 600)
+            overview_row(c, y, label, tests[name]["rows"][index], "", change(tests[name], index), scale, places, zero)
             y += 28
         c.line(zero, top, zero, y, "line", 1.5)
         y += 8
     return c.svg()
 
 
+def glance_text(data):
+    parts = []
+    for label, name, index in data["cards"]:
+        test = data["tests"][name]
+        unit = test.get("unit", "")
+        first, second, now, other = (shown(value, unit) for value in test["rows"][index][1:])
+        ours = now if unit else f"{now} tok/s"
+        parts.append(f"{label}: {ours}, against {second} for version 0.2.0, {first} for 0.1.0 and {other} for llama.cpp.")
+    return "Four results of version 0.2.1. " + " ".join(parts)
+
+
 def glance(theme, data):
-    c = Canvas(theme, WIDTH, 124, "Four results of version 0.2.0", "Each card shows version 0.2.0 in large type, with version 0.1.0 and llama.cpp below it.")
-    for index, (value, meaning, before, other) in enumerate(data["headline"]):
-        x = index * 223
-        c.rect(x, 2, 211, 120, "card", 10)
-        c.text(x + 16, 42, value, 30, "tandem", 700)
-        c.text(x + 16, 66, meaning, 13.5, "ink")
-        c.text(x + 16, 88, f"TANDEM 0.1.0: {before}", 13, "soft")
-        c.text(x + 16, 107, f"llama.cpp: {other}", 13, "soft")
+    c = Canvas(theme, WIDTH, 143, "Four results of version 0.2.1", glance_text(data))
+    for place, (label, name, index) in enumerate(data["cards"]):
+        test = data["tests"][name]
+        unit = test.get("unit", "")
+        first, second, now, other = test["rows"][index][1:]
+        x = place * 223
+        c.rect(x, 2, 211, 139, "card", 10)
+        c.text(x + 16, 42, shown(now, unit or "tok/s"), 30, "tandem", 700)
+        c.text(x + 16, 66, label, 13.5, "ink")
+        for line, (program, value) in enumerate((("llama.cpp", other), ("TANDEM 0.2.0", second), ("TANDEM 0.1.0", first))):
+            c.text(x + 16, 88 + line * 19, f"{program}: {shown(value, unit)}", 13, "soft")
     return c.svg()
-
-

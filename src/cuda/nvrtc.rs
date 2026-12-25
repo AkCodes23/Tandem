@@ -1,6 +1,8 @@
+#[cfg(windows)]
 use std::env;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,9 +11,11 @@ use crate::cuda::driver::DynamicLibrary;
 use crate::error::{Result, TandemError};
 
 pub const NVRTC_DLL_NAME: &str = "nvrtc64_130_0.dll";
+#[cfg(windows)]
 const DEFAULT_CUDA_BIN_DIR: &str = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64";
 const NVRTC_SUCCESS: c_int = 0;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn SetDllDirectoryW(lp_path_name: *const u16) -> c_int;
@@ -22,6 +26,7 @@ unsafe extern "system" {
 /// The process-wide extra DLL search directory, as UTF-16 without the trailing NUL.
 ///
 /// `None` means no directory is set, which is the default.
+#[cfg(windows)]
 fn dll_directory() -> Option<Vec<u16>> {
     let mut buf = [0u16; 1024];
     // SAFETY: buf is a writable UTF-16 buffer of buf.len() elements.
@@ -33,6 +38,7 @@ fn dll_directory() -> Option<Vec<u16>> {
 }
 
 /// Sets, or with `None` clears, the process-wide extra DLL search directory.
+#[cfg(windows)]
 fn set_dll_directory(dir: Option<&[u16]>) {
     let owned: Option<Vec<u16>> =
         dir.map(|d| d.iter().copied().chain(std::iter::once(0)).collect());
@@ -44,6 +50,7 @@ fn set_dll_directory(dir: Option<&[u16]>) {
 }
 
 /// UTF-16 copy of a path, without a trailing NUL.
+#[cfg(windows)]
 fn path_to_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().collect()
@@ -123,6 +130,7 @@ impl NvrtcApi {
         Ok(NVRTC_INSTANCE.get().map(Arc::clone).unwrap_or(api))
     }
 
+    #[cfg(windows)]
     fn load_uncached() -> Result<Self> {
         // Restored on every failure path, so a failed probe does not clear a directory the host
         // process set for its own DLLs.
@@ -198,6 +206,11 @@ impl NvrtcApi {
             }
             Err(err) => Err(err),
         }
+    }
+
+    #[cfg(not(windows))]
+    fn load_uncached() -> Result<Self> {
+        Self::from_library(DynamicLibrary::load(NVRTC_DLL_NAME)?, NVRTC_DLL_NAME.to_string())
     }
 
     fn from_library(lib: DynamicLibrary, loaded_path: String) -> Result<Self> {

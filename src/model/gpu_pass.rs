@@ -276,6 +276,19 @@ impl GpuPass<'_> {
             self.kernels.packed.multiply_gated(self.stream, gate_up, sc.acts, gated_acts, rows)?;
             return self.kernels.packed.multiply(self.stream, down, gated_acts, self.hidden_rows(sc.proj_f32), rows);
         }
+        let unfused_bytes = (rows as usize)
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(ffn as usize))
+            .and_then(|n| n.checked_mul(F32_BYTES));
+        if unfused_bytes.is_none_or(|n| n > sc.workspace.byte_len) {
+            return Err(crate::error::TandemError::invalid_input(
+                "GpuPass::feed_forward",
+                format!(
+                    "unfused FFN output for {rows} rows (ffn_dim={ffn}) exceeds workspace size {} bytes",
+                    sc.workspace.byte_len
+                ),
+            ));
+        }
         self.multiply_stack(&lw.ffn_gate_up, sc.gate_up_f32)?;
         if reads_acts(&lw.ffn_down) {
             fused.fused_swiglu_acts(self.stream, sc.gate_up_f32, sc.acts, rows, ffn)?;

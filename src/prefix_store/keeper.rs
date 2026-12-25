@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
+use std::fmt::Display;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -40,6 +41,7 @@ pub struct KeeperCounters {
     pub restored_blocks: u64,
     pub saved_blocks: u64,
     pub refused_files: u64,
+    pub files_of_other_settings: u64,
     pub failed_writes: u64,
     pub failed_deletes: u64,
 }
@@ -117,6 +119,9 @@ pub trait SavedPrompts<T> {
     ) -> Vec<Released<T>>;
     fn close<E: StepEngine>(&mut self, engine: &mut E, batcher: &ContinuousBatcher);
     fn take_held(&mut self) -> Vec<T>;
+    fn counters(&self) -> Option<KeeperCounters> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -206,6 +211,7 @@ impl<T, P: BufferPool> PromptKeeper<T, P> {
         key: StoreKey,
         segment_blocks: usize,
     ) -> Self {
+        let counters = report_unused_files(&index);
         Self {
             disk,
             slots,
@@ -219,7 +225,7 @@ impl<T, P: BufferPool> PromptKeeper<T, P> {
             writes_in_flight: 0,
             disk_moved: Instant::now(),
             next_sequence: FIRST_RESTORE_SEQUENCE,
-            counters: KeeperCounters::default(),
+            counters,
             _folder_lock: None,
         }
     }
@@ -345,6 +351,9 @@ impl<T, P: BufferPool> PromptKeeper<T, P> {
         };
         if ticket == sequence {
             let uploaded = upload(engine, running, segment, slot.bytes_mut());
+            if let Err(err) = &uploaded {
+                eprintln!("[tandem] could not restore a saved prompt, so it is read again: {err}");
+            }
             running.settled[segment] = Some(uploaded.is_ok());
         }
         self.give_back(slot);
@@ -408,7 +417,7 @@ impl<T, P: BufferPool> PromptKeeper<T, P> {
         let (ReadOutcome::Damaged(reason) | ReadOutcome::Unreadable(reason)) = done.outcome else {
             return Some(done.buffer);
         };
-        eprintln!("[tandem] ignoring saved prompt {}: {reason}", done.path.display());
+        report_refused(&done.path, &reason);
         self.index.remove(&done.path);
         done.left_behind.into_iter().for_each(|left| self.index.count_left_behind(left));
         self.counters.refused_files += 1;
@@ -505,17 +514,23 @@ impl<T, P: BufferPool> PromptKeeper<T, P> {
         let bytes = header.file_bytes();
         let own = self.index.lookup(&save.chain);
         let already_saved = save.replaces.as_ref().map_or(segment.start, SegmentPlan::end_block);
-        let room = (segment.end > already_saved).then(|| self.index.make_room(bytes + self.bytes_in_flight, &own)).flatten();
-        let (Some(delete), Some(io)) = (room, engine.block_io()) else {
+        if segment.end <= already_saved || engine.block_io().is_none() {
             self.slots.give_back(slot);
             return Ok(false);
-        };
+        }
         let window = SegmentWindow { segment_blocks: segment.len(), first: 0 };
-        let copied = io.copy_out(window, &live[segment.clone()], slot.bytes_mut());
+        let copied = engine
+            .block_io()
+            .expect("checked block_io above")
+            .copy_out(window, &live[segment.clone()], slot.bytes_mut());
         if let Err(err) = copied {
             self.slots.give_back(slot);
             return Err(err);
         }
+        let Some(delete) = self.index.make_room(bytes + self.bytes_in_flight, &own) else {
+            self.slots.give_back(slot);
+            return Ok(false);
+        };
         let path = self.index.path_for(&header, save.chain.hashes[segment.end - 1]);
         let used = used_at(save.started, segment.start);
         let replaces = save.replaces.take().map(|plan| plan.path);
@@ -625,16 +640,43 @@ impl<T, P: BufferPool> SavedPrompts<T> for PromptKeeper<T, P> {
 
     fn close<E: StepEngine>(&mut self, engine: &mut E, batcher: &ContinuousBatcher) {
         let started = Instant::now();
-        while (self.is_saving() || self.writes_in_flight > 0) && started.elapsed() < CLOSE_LIMIT {
+        while (self.is_saving() || self.writes_in_flight > 0 || self.slots.lent() > 0)
+            && started.elapsed() < CLOSE_LIMIT
+        {
             if self.is_saving() {
                 self.pump_save(engine, batcher, IDLE_WAIT);
             }
             self.collect_writes(IDLE_WAIT);
+            self.collect_late_reads(Duration::ZERO);
         }
+        self.disk.stop_workers();
+        self.collect_writes(Duration::ZERO);
+        self.collect_late_reads(Duration::ZERO);
     }
 
     fn take_held(&mut self) -> Vec<T> {
         self.restores.drain(..).map(|restore| restore.waiting).collect()
+    }
+
+    fn counters(&self) -> Option<KeeperCounters> {
+        Some(self.counters)
+    }
+}
+
+fn report_refused(path: &Path, reason: &dyn Display) {
+    eprintln!("[tandem] ignoring saved prompt {}: {reason}", path.display());
+}
+
+fn report_unused_files(index: &SegmentIndex) -> KeeperCounters {
+    index.refused().iter().chain(index.unreadable()).for_each(|(path, reason)| report_refused(path, reason));
+    let others = index.of_other_settings();
+    if others > 0 {
+        eprintln!("[tandem] {others} files of saved prompts belong to another model, draft model, version, KV format or layer split and are not used");
+    }
+    KeeperCounters {
+        refused_files: index.refused().len() as u64,
+        files_of_other_settings: others as u64,
+        ..KeeperCounters::default()
     }
 }
 

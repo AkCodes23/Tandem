@@ -10,7 +10,7 @@ use crate::json::{JsonObject, JsonValue, json_escape, parse_json};
 
 use super::chat::Delta;
 use super::http::{CompletionRequest, EngineBackend, SubmissionHandle};
-use super::request::completion_request;
+use super::request::{completion_request, completion_request_without_grammar};
 use super::response::{self, Failure, Format, Output};
 
 type Parsed<T> = std::result::Result<T, String>;
@@ -44,12 +44,34 @@ struct Translated {
 }
 
 impl Translated {
+    fn into_fields(mut self) -> (JsonObject, Option<bool>) {
+        let deferred_thinking = if self.thinking == Some(true) {
+            self.fields.push(("chat_template_kwargs", node([("enable_thinking", JsonValue::Bool(true))])));
+            None
+        } else {
+            self.thinking
+        };
+        (self.fields.into_iter().map(|(key, value)| (key.to_string(), value)).collect(), deferred_thinking)
+    }
+
     fn into_request(self, max_deadline_ms: u64) -> Parsed<CompletionRequest> {
-        let fields: JsonObject = self.fields.into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+        let default_length = self.default_length;
+        let (fields, deferred_thinking) = self.into_fields();
         let mut request = completion_request(&fields, max_deadline_ms)?;
-        request.chat.thinking = self.thinking;
-        if let Some(length) = self.default_length {
+        if let Some(thinking) = deferred_thinking {
+            request.chat.thinking = Some(thinking);
+        }
+        if let Some(length) = default_length {
             request.max_tokens = length;
+        }
+        Ok(request)
+    }
+
+    fn into_request_for_count(self, max_deadline_ms: u64) -> Parsed<CompletionRequest> {
+        let (fields, deferred_thinking) = self.into_fields();
+        let mut request = completion_request_without_grammar(&fields, max_deadline_ms)?;
+        if let Some(thinking) = deferred_thinking {
+            request.chat.thinking = Some(thinking);
         }
         Ok(request)
     }
@@ -275,12 +297,12 @@ impl Totals {
 trait Dialect {
     fn begin(&mut self) -> String;
     fn alive(&self) -> String;
-    fn opened(&self, at: usize, part: &Part) -> String;
-    fn grew(&self, at: usize, part: &Part, piece: &str) -> String;
-    fn closed(&self, at: usize, part: &Part) -> String;
-    fn end(&self, parts: &[Part], totals: Totals) -> String;
+    fn opened(&mut self, at: usize, part: &Part) -> String;
+    fn grew(&mut self, at: usize, part: &Part, piece: &str) -> String;
+    fn closed(&mut self, at: usize, part: &Part) -> String;
+    fn end(&mut self, parts: &[Part], totals: Totals) -> String;
     fn body(&self, parts: &[Part], totals: Totals) -> String;
-    fn failed(&self, failure: &Failure) -> String;
+    fn failed(&mut self, failure: &Failure) -> String;
     fn stopped(&mut self, _text: &str) {}
     fn refuse(writer: &mut TcpStream, failure: &Failure) -> io::Result<()>;
 }

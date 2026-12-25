@@ -162,7 +162,6 @@ fn tool_arguments_are_always_an_object() {
         format!(r#""tools":[{{"type":"function","function":{{"name":"f","strict":{strict},"parameters":{parameters}}}}}]"#)
     };
     for parameters in [
-        r#"{"oneOf":[{"type":"object"}]}"#,
         r#"{"enum":[1,2]}"#,
         r#"{"const":"x"}"#,
         r#"{"not":{"type":"string"}}"#,
@@ -176,6 +175,8 @@ fn tool_arguments_are_always_an_object() {
         let loose = post(&server, "", &tool(parameters, false));
         assert!(loose.starts_with("HTTP/1.1 200") && loose.contains("X-Tandem-Schema-Relaxed: f: "), "{parameters}: {loose}");
     }
+    let one_of = post(&server, "", &tool(r#"{"oneOf":[{"type":"object"}]}"#, true));
+    assert!(one_of.starts_with("HTTP/1.1 200") && !one_of.contains("X-Tandem-Schema-Relaxed"), "{one_of}");
     let open = post(&server, "", &tool(r#"{"title":"T","description":"d","$defs":{}}"#, true));
     assert!(open.starts_with("HTTP/1.1 200") && !open.contains("X-Tandem-Schema-Relaxed"), "{open}");
 }
@@ -460,7 +461,7 @@ fn a_refused_client_that_waits_for_100_continue_gets_only_the_final_status() {
     let open = server("hi", "stop", ServerConfig::default());
     let keyed = server("hi", "stop", keyed);
     for (server, headers, status) in [
-        (&open, "Host: localhost\r\nContent-Length: 3000000\r\n", "HTTP/1.1 413"),
+        (&open, "Host: localhost\r\nContent-Length: 40000000\r\n", "HTTP/1.1 413"),
         (&open, "Host: evil.example\r\nContent-Length: 9\r\n", "HTTP/1.1 403"),
         (&keyed, "Host: localhost\r\nContent-Length: 9\r\n", "HTTP/1.1 401"),
     ] {
@@ -479,4 +480,76 @@ fn an_old_protocol_client_is_never_sent_100_continue() {
         "POST /v1/chat/completions HTTP/1.0\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n",
     );
     assert!(answer.starts_with("HTTP/1.1 408"), "{answer}");
+}
+
+#[test]
+fn top_p_zero_and_out_of_range_are_rejected_at_the_http_boundary() {
+    let server = server("hi", "stop", ServerConfig::default());
+    for bad in ["0.0", "-0.1", "1.1"] {
+        let refused = post(&server, "", &format!(r#""top_p":{bad}"#));
+        assert!(refused.starts_with("HTTP/1.1 400"), "{bad}: {refused}");
+        assert!(refused.contains("top_p"), "{bad}: {refused}");
+    }
+    for good in ["0.01", "1.0"] {
+        let ok = post(&server, "", &format!(r#""top_p":{good}"#));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{good}: {ok}");
+    }
+}
+
+#[test]
+fn chunked_request_bodies_and_bad_expect_headers_are_handled() {
+    let server = server("hi", "stop", ServerConfig::default());
+    let json = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+    let (a, b) = json.split_at(12);
+    let chunked = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\
+         {:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+        a.len(),
+        b.len()
+    );
+    let answer = send(&server, &chunked);
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    let conflict = send(
+        &server,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    assert!(conflict.starts_with("HTTP/1.1 400"), "{conflict}");
+
+    let expect = send(
+        &server,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: something-else\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(expect.starts_with("HTTP/1.1 417"), "{expect}");
+}
+
+#[test]
+fn streaming_emits_keepalive_during_long_wait_before_first_token() {
+    struct Delayed;
+    impl EngineBackend for Delayed {
+        fn submit(&self, _request: CompletionRequest) -> Result<SubmissionHandle, RejectInfo> {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(750));
+                let _ = tx.send(StreamEvent::Token { text: "ok".to_string(), token_id: 0, is_marker: false });
+                let _ = tx.send(StreamEvent::Done { finish_reason: "stop", prompt_tokens: 1, completion_tokens: 1 });
+            });
+            Ok(SubmissionHandle { req_id: 1, events: rx })
+        }
+        fn cancel(&self, _req_id: u64) {}
+        fn health(&self) -> HealthSnapshot {
+            HealthSnapshot { status: "ok".to_string(), ..HealthSnapshot::default() }
+        }
+        fn models(&self) -> Vec<ModelEntry> {
+            Vec::new()
+        }
+    }
+    let config = ServerConfig { bind_addr: "127.0.0.1:0".to_string(), ..ServerConfig::default() };
+    let server = HttpServer::start(config, Arc::new(Delayed)).expect("server");
+    let answer = post(&server, "", r#""stream":true"#);
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    assert!(answer.contains(": keepalive\n\n"), "{answer}");
+    let keepalive_at = answer.find(": keepalive\n\n").unwrap();
+    let token_at = answer.find("\"content\":\"ok\"").unwrap();
+    assert!(keepalive_at < token_at, "{answer}");
 }

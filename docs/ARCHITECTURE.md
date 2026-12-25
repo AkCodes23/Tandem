@@ -29,14 +29,14 @@ The connection thread looks every 50 ms whether the client is still there. If th
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/one-pass-dark.svg">
-  <img src="images/one-pass-light.svg" alt="Diagram. While someone is receiving an answer, next tokens and new prompts take up to 256 rows in a pass, and drafted tokens come on top. When nobody is, a pass holds up to 640 prompt tokens." width="880">
+  <img src="images/one-pass-light.svg" alt="Diagram. While someone is receiving an answer, next tokens, drafted tokens and new prompts take up to 256 rows in a pass. When nobody is, a pass holds up to 640 prompt tokens." width="880">
 </picture>
 
 A row is one token of one user at one position. A pass holds at most 640 rows, 32 users and 32 rows that produce an output.
 
 - Every user who is receiving an answer gets a row first.
-- New prompts share the rest, first come, first served. These two kinds take up to 256 rows while someone is receiving an answer, and up to 640 when nobody is. A long prompt therefore stops the other answers only briefly.
-- [Drafted tokens](#drafting) are added on top. Each needs one of the 32 output rows. Next tokens and prompts that end in this pass use these rows too. Drafts therefore get shorter as more users are active, and stop at 32 users.
+- New prompts share the rest, first come, first served. A pass has up to 256 rows while someone is receiving an answer, and up to 640 when nobody is. A long prompt therefore stops the other answers only briefly.
+- [Drafted tokens](#drafting) take rows from the prompts when the pass is full, but at most half of the prompt rows. Each needs one of the 32 output rows. Next tokens and prompts that end in this pass use these rows too. Drafts therefore get shorter as more users are active, and stop at 32 users.
 
 If a pass fails, the requests in that pass get an error and the server goes on. If the GPU itself is lost, every client gets an error and the server ends.
 
@@ -101,6 +101,8 @@ Checking several tokens in one pass costs less than running one pass for each. T
 - *The chat.* `src/speculative.rs` looks for an earlier place where the last token also appeared, and proposes what came after it. Longer matches go first. It helps when an answer repeats text, as in edits and quotes.
 - *A drafter.* `--draft-model` loads a DFlash2 model that was trained for one main model. It proposes a block of tokens in one pass. If the end of the block matches earlier text, a copy of that text can extend it.
 
+**Several users.** One pass of the drafter serves up to four users, and up to eight users share two passes. The draft of a user is the same as in a pass of their own. The output rows of the next pass then go to the drafts with the best expected gain. A user whose text repeats keeps the copy from the chat if it is the surer draft. `src/speculative/together.rs` makes these choices.
+
 **How many tokens are sent.** Drafts from the chat have 1, 3, 7 or 15 tokens. With a drafter and a single user, a copy can have 23. The engine tracks how often drafted tokens were right. With a drafter it also measures what passes cost. Without one it uses fixed estimates. It picks the length with the best expected gain, or drafts nothing. The drafter needs the whole main model on the GPU.
 
 **Why the answer stays the same.** The engine samples every checked row with the settings of the request, as if the earlier drafted tokens had already been accepted. It keeps drafted tokens while they equal the sampled ones. At the first difference it keeps the sampled token and removes the rest from the cache. This also holds for sampled requests with a fixed seed, and for structured output.
@@ -153,7 +155,7 @@ With `--prefix-cache-dir`, `tandem serve` writes cache blocks to disk and can lo
 - A prompt is loaded when that saves at least 8 blocks, which is 128 tokens.
 - `--prefix-cache-mib` limits the size. TANDEM deletes the least recently used files first, and at the next start files that were not used for 30 days.
 - One server can use a folder at a time. Only the current Windows user can read the files. TANDEM does not save on drives without file permissions.
-- With a drafter, prompts are saved but not loaded, because the drafter needs data that the files do not hold.
+- With a drafter, a file also holds the drafter's cache of the same tokens, which makes it about a quarter larger with a q8_0 cache. A server loads only files saved with the same drafter file, or without a drafter if it has none. At the start it says how many files of the same model and build it does not use because they were made with another drafter, cache format or layer split. A drafter can change the cache format, because it leaves less room for the cache.
 
 The files contain your prompts as token numbers, without encryption. Protect the folder as you would protect the text.
 

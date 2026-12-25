@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use super::http::ServerConfig;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const DRAIN_BUDGET_MS: u64 = 1000;
 const MAX_DRAIN_BYTES: usize = MAX_BODY_BYTES + 64 * 1024;
 const OPEN_PATH: &str = "/health";
@@ -16,15 +16,23 @@ pub struct Refusal {
     pub status: (u16, &'static str),
     pub code: &'static str,
     pub message: String,
+    pub path: String,
 }
 
 impl Refusal {
     fn new(status: u16, phrase: &'static str, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status: (status, phrase), code, message: message.into() }
+        Self { status: (status, phrase), code, message: message.into(), path: String::new() }
     }
 
     fn bad_request(message: impl Into<String>) -> Self {
         Self::new(400, "Bad Request", "bad_request", message)
+    }
+
+    fn at(mut self, path: &str) -> Self {
+        if self.path.is_empty() && !path.is_empty() {
+            self.path = path.to_string();
+        }
+        self
     }
 }
 
@@ -63,6 +71,7 @@ struct Head {
     authorization: Option<String>,
     api_key: Option<String>,
     content_length: Option<usize>,
+    is_chunked: bool,
     is_http_1_0: bool,
     expects_continue: bool,
 }
@@ -98,30 +107,81 @@ pub fn read_http_request(stream: &TcpStream, config: &ServerConfig) -> WireResul
     let deadline = started + config.header_timeout.min(config.read_timeout);
     let mut reader = BufReader::new(DeadlineReader { stream, deadline, idle: config.idle_timeout });
     let head = read_head(&mut reader)?;
-    check_source(&head, on_loopback)?;
+    let path = head.path.clone();
+    check_source(&head, on_loopback).map_err(|err| err.at(&path))?;
     let is_authorized = has_key(&head, config.api_key.as_ref());
     let body_bytes = head.content_length.unwrap_or(0);
-    let is_open = head.path == OPEN_PATH && body_bytes == 0;
+    let is_open = head.path == OPEN_PATH && body_bytes == 0 && !head.is_chunked;
     if !is_authorized && !is_open {
         let message = "a valid 'Authorization: Bearer' or 'x-api-key' key is required";
-        return Err(Refusal::new(401, "Unauthorized", "invalid_api_key", message));
+        return Err(Refusal::new(401, "Unauthorized", "invalid_api_key", message).at(&path));
     }
     if body_bytes > MAX_BODY_BYTES {
-        return Err(Refusal::new(413, "Payload Too Large", "bad_request", "request body exceeds limit"));
+        return Err(Refusal::new(413, "Payload Too Large", "bad_request", "request body exceeds limit").at(&path));
     }
-    invite_body(stream, &head)?;
+    invite_body(stream, &head).map_err(|err| err.at(&path))?;
     reader.get_mut().deadline = started + config.read_timeout;
-    let mut body = vec![0u8; body_bytes];
-    reader.read_exact(&mut body).map_err(|err| read_error(&err, "body"))?;
+    let body = if head.is_chunked {
+        read_chunked_body(&mut reader).map_err(|err| err.at(&path))?
+    } else {
+        let mut body = vec![0u8; body_bytes];
+        reader.read_exact(&mut body).map_err(|err| read_error(&err, "body").at(&path))?;
+        body
+    };
     Ok(HttpRequest { method: head.method, path: head.path, is_authorized, body })
 }
 
 fn invite_body(mut stream: &TcpStream, head: &Head) -> WireResult<()> {
-    if !head.expects_continue || head.is_http_1_0 || head.content_length.unwrap_or(0) == 0 {
+    let has_body = head.is_chunked || head.content_length.unwrap_or(0) > 0;
+    if !head.expects_continue || head.is_http_1_0 || !has_body {
         return Ok(());
     }
     let sent = stream.write_all(CONTINUE_REPLY);
     sent.map_err(|err| Refusal::bad_request(format!("failed to answer Expect: {err}")))
+}
+
+fn read_chunked_body(reader: &mut BufReader<DeadlineReader<'_>>) -> WireResult<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let size_line = read_bounded_line(reader, MAX_HEADER_BYTES, "chunk size")?;
+        if size_line.is_empty() {
+            return Err(Refusal::bad_request("unexpected EOF in chunked body"));
+        }
+        let size_str = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if size_str.is_empty() || !size_str.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Refusal::bad_request("invalid chunk size"));
+        }
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| Refusal::new(413, "Payload Too Large", "bad_request", "request body exceeds limit"))?;
+        if size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let line = read_bounded_line(reader, MAX_HEADER_BYTES - trailer_bytes, "chunk trailer")?;
+                if line.is_empty() {
+                    return Err(Refusal::bad_request("unexpected EOF in chunk trailer"));
+                }
+                trailer_bytes += line.len();
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    return Ok(body);
+                }
+            }
+        }
+        if body.len().checked_add(size).is_none_or(|total| total > MAX_BODY_BYTES) {
+            return Err(Refusal::new(413, "Payload Too Large", "bad_request", "request body exceeds limit"));
+        }
+        let start = body.len();
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..]).map_err(|err| read_error(&err, "chunk data"))?;
+        let terminator = read_bounded_line(reader, 4, "chunk terminator")?;
+        if terminator != "\r\n" && terminator != "\n" {
+            return Err(Refusal::bad_request("missing CRLF after chunk data"));
+        }
+    }
 }
 
 fn read_head(reader: &mut BufReader<DeadlineReader<'_>>) -> WireResult<Head> {
@@ -140,9 +200,9 @@ fn read_head(reader: &mut BufReader<DeadlineReader<'_>>) -> WireResult<Head> {
     };
     let mut used = request_line.len();
     loop {
-        let line = read_bounded_line(reader, MAX_HEADER_BYTES - used, "header")?;
+        let line = read_bounded_line(reader, MAX_HEADER_BYTES - used, "header").map_err(|err| err.at(&head.path))?;
         if line.is_empty() {
-            return Err(Refusal::bad_request("unexpected EOF in headers"));
+            return Err(Refusal::bad_request("unexpected EOF in headers").at(&head.path));
         }
         used += line.len();
         let line = line.trim_end_matches(['\r', '\n']);
@@ -150,7 +210,7 @@ fn read_head(reader: &mut BufReader<DeadlineReader<'_>>) -> WireResult<Head> {
             return Ok(head);
         }
         if let Some((name, value)) = line.split_once(':') {
-            read_header(&mut head, name.trim(), value.trim())?;
+            read_header(&mut head, name.trim(), value.trim()).map_err(|err| err.at(&head.path))?;
         }
     }
 }
@@ -165,16 +225,42 @@ fn set_once<T>(field: &mut Option<T>, name: &str, value: T) -> WireResult<()> {
 fn read_header(head: &mut Head, name: &str, value: &str) -> WireResult<()> {
     match name.to_ascii_lowercase().as_str() {
         "content-length" => {
+            if head.is_chunked {
+                return Err(Refusal::bad_request("Content-Length and Transfer-Encoding cannot be sent together"));
+            }
             let bytes = value.parse().map_err(|_| Refusal::bad_request("invalid Content-Length header"))?;
             set_once(&mut head.content_length, "Content-Length", bytes)?;
         }
-        "expect" => head.expects_continue = value.eq_ignore_ascii_case("100-continue"),
+        "expect" => {
+            if value.eq_ignore_ascii_case("100-continue") {
+                head.expects_continue = true;
+            } else {
+                return Err(Refusal::new(
+                    417,
+                    "Expectation Failed",
+                    "expectation_failed",
+                    format!("unsupported Expect header '{value}'"),
+                ));
+            }
+        }
         "host" => set_once(&mut head.host, "Host", value.to_string())?,
         "origin" => set_once(&mut head.origin, "Origin", value.to_string())?,
         "authorization" => set_once(&mut head.authorization, "Authorization", value.to_string())?,
         "x-api-key" => set_once(&mut head.api_key, "x-api-key", value.to_string())?,
-        "transfer-encoding" if !value.eq_ignore_ascii_case("identity") => {
-            return Err(Refusal::bad_request("chunked transfer-encoding is not supported"));
+        "transfer-encoding" => {
+            if value.eq_ignore_ascii_case("identity") {
+                return Ok(());
+            }
+            if !value.eq_ignore_ascii_case("chunked") {
+                return Err(Refusal::bad_request(format!("unsupported transfer-encoding '{value}'")));
+            }
+            if head.content_length.is_some() {
+                return Err(Refusal::bad_request("Content-Length and Transfer-Encoding cannot be sent together"));
+            }
+            if head.is_chunked {
+                return Err(Refusal::bad_request("the Transfer-Encoding header came twice"));
+            }
+            head.is_chunked = true;
         }
         _ => {}
     }

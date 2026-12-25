@@ -165,11 +165,11 @@ def machine(theme, data):
 
 
 def one_pass(theme, data):
-    c = Canvas(theme, WIDTH, 292, "What goes into one pass", "While someone is receiving an answer, the users' next tokens and new prompts take up to 256 rows. Drafted tokens come on top, as long as they and the next tokens are at most 32. When nobody is receiving an answer, a pass holds up to 640 prompt tokens.")
+    c = Canvas(theme, WIDTH, 292, "What goes into one pass", "While someone is receiving an answer, the users' next tokens, drafted tokens and new prompts take up to 256 rows. Next tokens and drafted tokens together are at most 32. When nobody is receiving an answer, a pass holds up to 640 prompt tokens.")
     scale = 840 / 640
-    users, prompts, drafts = 8 * scale, 248 * scale, 24 * scale
+    users, prompts, drafts = 8 * scale, 224 * scale, 24 * scale
     c.legend(20, 28, [("next token of each user", "gpu", 188), ("new prompts", "cpu", 118), ("drafted tokens", "disk", 0)])
-    c.text(20, 70, "While someone is receiving an answer: up to 256 tokens, plus drafted ones", 15, "ink", 600)
+    c.text(20, 70, "While someone is receiving an answer: up to 256 tokens", 15, "ink", 600)
     c.rect(20, 84, 840, 44, "card", 6, "hair")
     c.rect(20, 84, users, 44, "gpu", 3)
     c.rect(22 + users, 84, prompts - 2, 44, "cpu", 3)

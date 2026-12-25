@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::mem::size_of;
 
 use crate::cuda::CudaContext;
@@ -15,6 +16,7 @@ pub const MAX_EXPERIMENTAL_PINNED_POOL_BYTES: usize = 512 * 1024 * 1024;
 /// Mandatory free physical Windows RAM floor during supported workloads: 1.0 GiB.
 pub const MIN_FREE_HOST_RAM_FLOOR_BYTES: usize = 1024 * 1024 * 1024;
 
+#[cfg(windows)]
 #[repr(C)]
 struct MemoryStatusEx {
     dw_length: u32,
@@ -28,12 +30,36 @@ struct MemoryStatusEx {
     ull_avail_extended_virtual: u64,
 }
 
+#[cfg(windows)]
 const _: () = assert!(size_of::<MemoryStatusEx>() == 64);
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
     fn GetLastError() -> u32;
+}
+
+#[cfg(not(windows))]
+const MEMINFO_PATH: &str = "/proc/meminfo";
+
+#[cfg(not(windows))]
+fn parse_meminfo(text: &str) -> Result<HostRamSnapshot> {
+    let bytes_of = |field: &str| {
+        let value = text.lines().find_map(|line| line.strip_prefix(field)?.strip_prefix(':'));
+        let kib = value.and_then(|value| value.trim().strip_suffix("kB")?.trim().parse::<usize>().ok());
+        kib.and_then(|kib| kib.checked_mul(1024)).ok_or_else(|| {
+            TandemError::invalid_input("HostRamSnapshot::query", format!("{MEMINFO_PATH} has no usable {field}"))
+        })
+    };
+    let total = bytes_of("MemTotal")?;
+    let available = bytes_of("MemAvailable")?;
+    Ok(HostRamSnapshot {
+        total_physical_bytes: total,
+        available_physical_bytes: available,
+        total_pagefile_bytes: total.saturating_add(bytes_of("SwapTotal")?),
+        available_pagefile_bytes: available.saturating_add(bytes_of("SwapFree")?),
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -45,6 +71,16 @@ pub struct HostRamSnapshot {
 }
 
 impl HostRamSnapshot {
+    #[cfg(not(windows))]
+    pub fn query() -> Result<Self> {
+        let text = std::fs::read_to_string(MEMINFO_PATH).map_err(|err| {
+            let os_error = err.raw_os_error().unwrap_or(0) as u32;
+            TandemError::win32_io("ReadFile", MEMINFO_PATH, 0, os_error, err.to_string())
+        })?;
+        parse_meminfo(&text)
+    }
+
+    #[cfg(windows)]
     pub fn query() -> Result<Self> {
         let mut status = MemoryStatusEx {
             dw_length: size_of::<MemoryStatusEx>() as u32,
@@ -193,7 +229,10 @@ pub struct HostRamBudget {
 
 impl HostRamBudget {
     /// Computes admissible host weight memory:
-    /// `max(0, live_available_physical_ram - free_floor_bytes - pinned_bytes - runtime_reserve_bytes)`.
+    /// `max(0, min(available_physical_bytes, available_pagefile_bytes) - free_floor_bytes - pinned_bytes - runtime_reserve_bytes)`.
+    ///
+    /// Capping by `available_pagefile_bytes` (`ullAvailPageFile` on Windows) prevents committing
+    /// past the OS commit limit when physical RAM is free but the page file is nearly exhausted.
     ///
     /// Enforces `free_floor_bytes >= MIN_FREE_HOST_RAM_FLOOR_BYTES` (1.0 GiB).
     pub fn compute(
@@ -223,9 +262,10 @@ impl HostRamBudget {
         let total_reserved = free_floor_bytes
             .saturating_add(pinned_bytes)
             .saturating_add(runtime_reserve_bytes);
-        let admissible_weight_bytes = snapshot
+        let available_commit = snapshot
             .available_physical_bytes
-            .saturating_sub(total_reserved);
+            .min(snapshot.available_pagefile_bytes);
+        let admissible_weight_bytes = available_commit.saturating_sub(total_reserved);
 
         Ok(Self {
             snapshot,
@@ -265,9 +305,10 @@ impl HostRamBudget {
             return Err(TandemError::invalid_input(
                 "HostRamBudget::admit_weights",
                 format!(
-                    "host weight request ({requested_bytes} bytes) exceeds admissible host RAM budget ({} bytes; available physical {} bytes, floor {} bytes)",
+                    "host weight request ({requested_bytes} bytes) exceeds admissible host RAM budget ({} bytes; available physical {} bytes, available pagefile {} bytes, floor {} bytes)",
                     self.admissible_weight_bytes,
                     self.snapshot.available_physical_bytes,
+                    self.snapshot.available_pagefile_bytes,
                     self.free_floor_bytes
                 ),
             ));
@@ -406,6 +447,62 @@ mod tests {
             HostRamBudget::compute(clean, MIN_FREE_HOST_RAM_FLOOR_BYTES - 1, 0, 0),
             Err(TandemError::InvalidInput { .. })
         ));
+    }
+
+    #[test]
+    fn host_ram_budget_caps_by_available_pagefile_commit_limit() {
+        let low_commit = HostRamSnapshot {
+            total_physical_bytes: 16 * GIB,
+            available_physical_bytes: 12 * GIB,
+            total_pagefile_bytes: 16 * GIB,
+            available_pagefile_bytes: 3 * GIB,
+        };
+        let budget = HostRamBudget::compute(
+            low_commit,
+            MIN_FREE_HOST_RAM_FLOOR_BYTES,
+            DEFAULT_PINNED_POOL_BYTES,
+            512 * MIB,
+        )
+        .unwrap();
+        assert_eq!(
+            budget.admissible_weight_bytes,
+            3 * GIB - GIB - DEFAULT_PINNED_POOL_BYTES - 512 * MIB
+        );
+        assert!(budget.admit_weights(budget.admissible_weight_bytes).is_ok());
+        assert!(budget.admit_weights(budget.admissible_weight_bytes + 1).is_err());
+
+        let exhausted_commit = HostRamSnapshot {
+            available_pagefile_bytes: 512 * MIB,
+            ..low_commit
+        };
+        let zero_budget =
+            HostRamBudget::compute(exhausted_commit, MIN_FREE_HOST_RAM_FLOOR_BYTES, 0, 0).unwrap();
+        assert_eq!(zero_budget.admissible_weight_bytes, 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn meminfo_gives_available_memory_and_counts_swap_as_the_page_file() {
+        let text = "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    9000000 kB\n\
+                    SwapCached:            7 kB\nSwapTotal:       2000000 kB\nSwapFree:        1500000 kB\n";
+        let expected = HostRamSnapshot {
+            total_physical_bytes: 16_000_000 * 1024,
+            available_physical_bytes: 9_000_000 * 1024,
+            total_pagefile_bytes: 18_000_000 * 1024,
+            available_pagefile_bytes: 10_500_000 * 1024,
+        };
+        assert_eq!(parse_meminfo(text), Ok(expected));
+
+        let broken = [
+            text.replace("MemAvailable", "MemOther"),
+            text.replace("9000000 kB", "many kB"),
+            text.replace("9000000 kB", "9000000"),
+            text.replace("9000000 kB", &format!("{} kB", usize::MAX)),
+            String::new(),
+        ];
+        for text in broken {
+            assert!(matches!(parse_meminfo(&text), Err(TandemError::InvalidInput { .. })), "{text}");
+        }
     }
 
     #[test]

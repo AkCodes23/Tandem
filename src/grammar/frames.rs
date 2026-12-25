@@ -140,16 +140,63 @@ fn string_step(state: u64, byte: u8, min: u32, max: u32) -> Step {
 
 const KEY_FREE: u64 = 0xFF_FFFF;
 const KEY_OFFSET_SHIFT: u32 = 8;
+const KEY_OFFSET_MASK: u64 = 0x0FFF;
+const KEY_HEX_SHIFT: u32 = 20;
+const KEY_HEX_MASK: u64 = 0x0FFF;
 const KEY_NAME_SHIFT: u32 = 32;
 
 fn key_state(name: u64, offset: u64, phase: u64) -> u64 {
-    name << KEY_NAME_SHIFT | offset << KEY_OFFSET_SHIFT | phase
+    key_state_hex(name, offset, phase, 0)
+}
+
+fn key_state_hex(name: u64, offset: u64, phase: u64, hex: u64) -> u64 {
+    name << KEY_NAME_SHIFT | (hex & KEY_HEX_MASK) << KEY_HEX_SHIFT | (offset & KEY_OFFSET_MASK) << KEY_OFFSET_SHIFT | phase
+}
+
+fn escaped_byte(byte: u8) -> Option<u8> {
+    match byte {
+        b'"' => Some(b'"'),
+        b'\\' => Some(b'\\'),
+        b'/' => Some(b'/'),
+        b'b' => Some(0x08),
+        b'f' => Some(0x0C),
+        b'n' => Some(b'\n'),
+        b'r' => Some(b'\r'),
+        b't' => Some(b'\t'),
+        _ => None,
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u64> {
+    match byte {
+        b'0'..=b'9' => Some(u64::from(byte - b'0')),
+        b'a'..=b'f' => Some(u64::from(byte - b'a' + 10)),
+        b'A'..=b'F' => Some(u64::from(byte - b'A' + 10)),
+        _ => None,
+    }
+}
+
+fn narrow_byte(avoid: &[String], name: u64, offset: u64, byte: u8) -> (u64, u64) {
+    if name == KEY_FREE || offset >= KEY_OFFSET_MASK {
+        return (KEY_FREE, 1);
+    }
+    let (next_name, next_offset) = narrow_names(avoid, name as usize, offset as usize, byte);
+    if next_offset > KEY_OFFSET_MASK { (KEY_FREE, 1) } else { (next_name, next_offset) }
+}
+
+fn narrow_char(avoid: &[String], mut name: u64, mut offset: u64, ch: char) -> (u64, u64) {
+    let mut buf = [0u8; 4];
+    for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+        (name, offset) = narrow_byte(avoid, name, offset, byte);
+    }
+    (name, offset)
 }
 
 fn key_step(avoid: &[String], state: u64, byte: u8) -> Step {
     let phase = state & PHASE_MASK;
     let name = state >> KEY_NAME_SHIFT;
-    let offset = state >> KEY_OFFSET_SHIFT & 0xFF_FFFF;
+    let offset = state >> KEY_OFFSET_SHIFT & KEY_OFFSET_MASK;
+    let hex = state >> KEY_HEX_SHIFT & KEY_HEX_MASK;
     match (phase, byte) {
         (OPEN, b'"') => {
             let first = if avoid.is_empty() { KEY_FREE } else { 0 };
@@ -160,20 +207,45 @@ fn key_step(avoid: &[String], state: u64, byte: u8) -> Step {
         (OPEN | KEY_COLON | KEY_SPACE, _) => return Step::DEAD,
         _ => {}
     }
-    let (name, offset) = match name {
-        KEY_FREE => (KEY_FREE, 1),
-        _ => narrow_names(avoid, name as usize, offset as usize, byte),
-    };
-    match inside_string(phase, byte) {
-        InString::Dead | InString::Phase(ESCAPE) => Step::DEAD,
-        InString::Quote => {
-            let at = state >> KEY_OFFSET_SHIFT & 0xFF_FFFF;
-            let current = state >> KEY_NAME_SHIFT;
-            let is_taken = avoid.get(current as usize).is_some_and(|name| name.len() as u64 == at);
-            if at == 0 || (current != KEY_FREE && is_taken) { Step::DEAD } else { Step::go(KEY_COLON) }
+    match (phase, inside_string(phase, byte)) {
+        (_, InString::Dead) => Step::DEAD,
+        (_, InString::Quote) => {
+            let is_taken = avoid.get(name as usize).is_some_and(|taken| taken.len() as u64 == offset);
+            if offset == 0 || (name != KEY_FREE && is_taken) { Step::DEAD } else { Step::go(KEY_COLON) }
         }
-        InString::Phase(phase) => Step::go(key_state(name, offset, phase)),
-        InString::Character => Step::go(key_state(name, offset, BODY)),
+        (BODY, InString::Phase(ESCAPE)) => Step::go(key_state(name, offset, ESCAPE)),
+        (ESCAPE, InString::Character) => {
+            let Some(decoded) = escaped_byte(byte) else {
+                return Step::DEAD;
+            };
+            let (name, offset) = narrow_byte(avoid, name, offset, decoded);
+            Step::go(key_state(name, offset, BODY))
+        }
+        (ESCAPE, InString::Phase(HEX_1)) => Step::go(key_state_hex(name, offset, HEX_1, 0)),
+        (HEX_1 | HEX_2 | HEX_2_BELOW_SURROGATES | HEX_3, InString::Phase(next_phase)) => {
+            let Some(nibble) = hex_nibble(byte) else {
+                return Step::DEAD;
+            };
+            Step::go(key_state_hex(name, offset, next_phase, hex << 4 | nibble))
+        }
+        (HEX_4, InString::Character) => {
+            let Some(nibble) = hex_nibble(byte) else {
+                return Step::DEAD;
+            };
+            let Some(ch) = char::from_u32((hex << 4 | nibble) as u32) else {
+                return Step::DEAD;
+            };
+            let (name, offset) = narrow_char(avoid, name, offset, ch);
+            Step::go(key_state(name, offset, BODY))
+        }
+        (_, InString::Phase(next_phase)) => {
+            let (name, offset) = narrow_byte(avoid, name, offset, byte);
+            Step::go(key_state(name, offset, next_phase))
+        }
+        (_, InString::Character) => {
+            let (name, offset) = narrow_byte(avoid, name, offset, byte);
+            Step::go(key_state(name, offset, BODY))
+        }
     }
 }
 
@@ -292,5 +364,48 @@ fn integer_digit(phase: u64, value: i64, (low, high): (i64, i64)) -> Step {
     match done || can_grow {
         true => Step { next, done },
         false => Step::DEAD,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_key(avoid: &[String], input: &[u8]) -> Step {
+        let mut state = 0u64;
+        for (at, &byte) in input.iter().enumerate() {
+            let step = key_step(avoid, state, byte);
+            if at + 1 == input.len() {
+                return step;
+            }
+            let Some(next) = step.next else {
+                return Step::DEAD;
+            };
+            state = next;
+        }
+        Step::DEAD
+    }
+
+    #[test]
+    fn extra_object_keys_accept_windows_paths_and_json_escapes() {
+        let avoid = vec!["taken".to_string()];
+        for valid in [
+            br#""C:\\foo\\bar": "#.as_slice(),
+            br#""a\"b\\c\/d\b\f\n\r\t": "#.as_slice(),
+            br#""\u0041\u00e9\ud000": "#.as_slice(),
+        ] {
+            assert_eq!(run_key(&avoid, valid), Step::DONE, "{}", String::from_utf8_lossy(valid));
+        }
+        assert_eq!(run_key(&avoid, br#""\ud800": "#), Step::DEAD);
+        assert_eq!(run_key(&avoid, br#""\x": "#), Step::DEAD);
+    }
+
+    #[test]
+    fn escaped_keys_still_block_declared_property_names() {
+        let avoid = vec![r"C:\foo\bar".to_string(), "a\"b".to_string(), "é".to_string()];
+        assert_eq!(run_key(&avoid, br#""C:\\foo\\bar": "#), Step::DEAD);
+        assert_eq!(run_key(&avoid, br#""\u00e9": "#), Step::DEAD);
+        assert_eq!(run_key(&avoid, br#""a\"b": "#), Step::DEAD);
+        assert_eq!(run_key(&avoid, br#""C:\\foo\\baz": "#), Step::DONE);
     }
 }

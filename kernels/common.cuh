@@ -35,6 +35,15 @@ TANDEM_DEVICE_INLINE const int* tandem_row_block_table(
 #define TANDEM_ACT_UNIT_BYTES 1152u
 #define TANDEM_ACT_SCALES 1024u
 #define TANDEM_ACT_SUMS 1088u
+#define TANDEM_QUIET_NAN_F32 __int_as_float(0x7fc00000)
+
+TANDEM_DEVICE_INLINE bool tandem_is_nonfinite_f32(float v) {
+    return (__float_as_uint(v) & 0x7F800000u) == 0x7F800000u;
+}
+
+TANDEM_DEVICE_INLINE float tandem_abs_or_inf(float v) {
+    return tandem_is_nonfinite_f32(v) ? __int_as_float(0x7f800000) : fabsf(v);
+}
 
 TANDEM_DEVICE_INLINE float tandem_half_to_float(unsigned int h) {
     float f;
@@ -87,14 +96,15 @@ TANDEM_DEVICE_INLINE void tandem_store_act_block(
     void* out, float value, unsigned int row, unsigned int block, unsigned int cols
 ) {
     const unsigned int lane = threadIdx.x & 31u;
+    const bool bad = __ballot_sync(0xFFFFFFFFu, tandem_is_nonfinite_f32(value)) != 0u;
     float amax = fabsf(value);
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, offset));
     }
-    const float d = amax / 127.0f;
-    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
-    int q = __float2int_rn(value * id);
+    const float d = bad ? TANDEM_QUIET_NAN_F32 : (amax / 127.0f);
+    const float id = (d != 0.0f && !bad) ? (1.0f / d) : 0.0f;
+    int q = bad ? 0 : __float2int_rn(value * id);
     q = (q > 127) ? 127 : (q < -127) ? -127 : q;
     int sum = q;
     #pragma unroll
@@ -163,23 +173,29 @@ TANDEM_DEVICE_INLINE void tandem_store_act_blocks(
     float scale[COUNT];
     #pragma unroll
     for (int i = 0; i < COUNT; ++i) {
-        scale[i] = fmaxf(fabsf(values[i >> 1][i & 1]), fabsf(values[i >> 1][(i & 1) + 2]));
+        scale[i] = fmaxf(
+            tandem_abs_or_inf(values[i >> 1][i & 1]),
+            tandem_abs_or_inf(values[i >> 1][(i & 1) + 2]));
     }
     tandem_largest_of_blocks<COUNT, WARPS>(scale, group, quad);
     int q[COUNT][2];
     int sum[COUNT];
     #pragma unroll
     for (int i = 0; i < COUNT; ++i) {
-        const float d = scale[i] / 127.0f;
+        const bool bad = tandem_is_nonfinite_f32(scale[i]);
+        const float d = bad ? TANDEM_QUIET_NAN_F32 : (scale[i] / 127.0f);
         scale[i] = d;
-        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        const float id = (d != 0.0f && !bad) ? (1.0f / d) : 0.0f;
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            q[i][h] = max(-127, min(127, __float2int_rn(values[i >> 1][(i & 1) + h * 2] * id)));
+            q[i][h] = bad ? 0 : max(-127, min(127, __float2int_rn(values[i >> 1][(i & 1) + h * 2] * id)));
         }
         sum[i] = q[i][0] + q[i][1];
     }
     tandem_sums_of_blocks<COUNT, WARPS>(sum, group, quad);
+    if (gate >= (cols >> 4u)) {
+        return;
+    }
     const unsigned int part = (gate >> 1u) & 3u;
     const unsigned long long tile_bytes = static_cast<unsigned long long>(tandem_act_units(cols)) * TANDEM_ACT_UNIT_BYTES;
     #pragma unroll

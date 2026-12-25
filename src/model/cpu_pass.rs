@@ -7,10 +7,11 @@ use std::ops::Range;
 use crate::cpu::{
     CpuThreadPool, MatmulInput, QuantizedRows, SimdLevel, detect_simd_level, f32_to_f16, gemm_cpu,
 };
-use crate::error::Result;
+use crate::error::{Result, TandemError};
 use crate::kv_cache::{BlockId, KV_BLOCK_SIZE};
 use crate::model::cpu_attention::{GROUP_HEADS, KvHead};
 use crate::model::scratch::MAX_BATCH_ROWS;
+use crate::model::stream::STREAM_MIN_ROWS;
 use crate::model::{CpuLayerWeights, CpuTensor, ModelConfig};
 use crate::ops::RopeLayout;
 use crate::tensor::DType;
@@ -74,11 +75,13 @@ pub(super) struct CpuRow<'a> {
 pub(super) struct CpuPass {
     pool: CpuThreadPool,
     simd: SimdLevel,
+    max_rows: usize,
     inv_freq: Vec<f32>,
     scratch: CpuScratch,
 }
 
-/// Row-major activation buffers with room for `MAX_BATCH_ROWS` rows.
+/// Row-major activation buffers sized for `max_rows` rows (`STREAM_MIN_ROWS - 1` when GPU
+/// streaming handles larger batches, otherwise `MAX_BATCH_ROWS`).
 struct CpuScratch {
     x: Vec<f32>,
     norm: Vec<f32>,
@@ -95,13 +98,32 @@ struct CpuScratch {
 }
 
 impl CpuPass {
-    pub fn new(cfg: &ModelConfig) -> Result<Self> {
-        let rows = |dim: usize| vec![0.0f32; MAX_BATCH_ROWS * dim];
+    pub fn max_rows_for_streaming(streaming_enabled: bool) -> usize {
+        if streaming_enabled {
+            STREAM_MIN_ROWS.saturating_sub(1).max(1)
+        } else {
+            MAX_BATCH_ROWS
+        }
+    }
+
+    pub fn new(cfg: &ModelConfig, streaming_enabled: bool) -> Result<Self> {
+        Self::new_with_max_rows(cfg, Self::max_rows_for_streaming(streaming_enabled))
+    }
+
+    pub fn new_with_max_rows(cfg: &ModelConfig, max_rows: usize) -> Result<Self> {
+        if max_rows == 0 || max_rows > MAX_BATCH_ROWS {
+            return Err(TandemError::invalid_input(
+                "CpuPass::new_with_max_rows",
+                format!("max_rows ({max_rows}) must be in 1..={MAX_BATCH_ROWS}"),
+            ));
+        }
+        let rows = |dim: usize| vec![0.0f32; max_rows * dim];
         let half_dim = cfg.head_dim / 2;
         let inv_head_dim = 1.0 / cfg.head_dim as f32;
         Ok(Self {
             pool: CpuThreadPool::new_default()?,
             simd: detect_simd_level(),
+            max_rows,
             inv_freq: (0..half_dim)
                 .map(|i| cfg.rope_theta.powf(-((2 * i) as f32) * inv_head_dim))
                 .collect(),
@@ -116,13 +138,42 @@ impl CpuPass {
                 gate: rows(cfg.ffn_dim),
                 up: rows(cfg.ffn_dim),
                 quantized: QuantizedRows::default(),
-                rotation: Vec::with_capacity(MAX_BATCH_ROWS * half_dim),
+                rotation: Vec::with_capacity(max_rows * half_dim),
             },
         })
     }
 
     pub fn pool(&self) -> &CpuThreadPool {
         &self.pool
+    }
+
+    /// Ensures `CpuScratch` holds at least `rows` rows (up to `MAX_BATCH_ROWS`).
+    pub fn ensure_rows(&mut self, cfg: &ModelConfig, rows: usize) -> Result<()> {
+        if rows > MAX_BATCH_ROWS {
+            return Err(TandemError::invalid_input(
+                "CpuPass::ensure_rows",
+                format!("batch has {rows} rows exceeding MAX_BATCH_ROWS ({MAX_BATCH_ROWS})"),
+            ));
+        }
+        if rows <= self.max_rows {
+            return Ok(());
+        }
+        let grow = |buf: &mut Vec<f32>, dim: usize| buf.resize(rows * dim, 0.0);
+        grow(&mut self.scratch.x, cfg.hidden_dim);
+        grow(&mut self.scratch.norm, cfg.hidden_dim);
+        grow(&mut self.scratch.q, cfg.q_dim());
+        grow(&mut self.scratch.k, cfg.kv_dim());
+        grow(&mut self.scratch.v, cfg.kv_dim());
+        grow(&mut self.scratch.attn, cfg.q_dim());
+        grow(&mut self.scratch.proj, cfg.hidden_dim);
+        grow(&mut self.scratch.gate, cfg.ffn_dim);
+        grow(&mut self.scratch.up, cfg.ffn_dim);
+        let half_dim = cfg.head_dim / 2;
+        if self.scratch.rotation.capacity() < rows * half_dim {
+            self.scratch.rotation.reserve(rows * half_dim - self.scratch.rotation.capacity());
+        }
+        self.max_rows = rows;
+        Ok(())
     }
 
     /// Residual stream of the batch, `[rows, hidden_dim]`. The caller fills it before `run` and
@@ -138,6 +189,7 @@ impl CpuPass {
         kv: &mut CpuKvCache,
         rows: &[CpuRow<'_>],
     ) -> Result<()> {
+        self.ensure_rows(cfg, rows.len())?;
         self.pool.set_width(if rows.len() == 1 { ONE_ROW_THREADS } else { self.pool.num_threads() });
         self.scratch.rotation.clear();
         for row in rows {
@@ -346,5 +398,12 @@ mod tests {
         let expected: Vec<u16> = wide.iter().map(|x| f32_to_f16(*x)).collect();
         assert_eq!(half, expected);
 
+    }
+
+    #[test]
+    fn cpu_scratch_shrinks_when_gpu_streaming_handles_wide_batches() {
+        assert_eq!(CpuPass::max_rows_for_streaming(true), STREAM_MIN_ROWS - 1);
+        assert_eq!(CpuPass::max_rows_for_streaming(false), MAX_BATCH_ROWS);
+        assert!(CpuPass::max_rows_for_streaming(true) < CpuPass::max_rows_for_streaming(false));
     }
 }

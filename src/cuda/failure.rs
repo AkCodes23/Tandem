@@ -22,17 +22,35 @@ impl Failure {
 
 #[cfg(test)]
 mod tests {
-    use crate::cuda::driver::{CUDA_DRIVER_DLL, CudaDriverApi};
+    use super::*;
+
+    fn driver_error(call: &'static str, code: i32) -> TandemError {
+        TandemError::CudaDriver {
+            call,
+            code,
+            name: format!("CODE_{code}"),
+            description: "synthetic".to_string(),
+        }
+    }
 
     #[test]
     fn only_errors_that_end_the_context_are_kept_and_the_first_one_stays() {
-        let driver = CudaDriverApi::load_uncached(CUDA_DRIVER_DLL).expect("driver");
+        let failure = Failure::default();
         for code in [1, 2, 101, 304, 400, 600, 701, 801] {
-            driver.error_for_code("cuLaunchKernel", code);
-            assert_eq!(driver.failure.cause(), None, "{code}");
+            failure.note(&driver_error("cuLaunchKernel", code));
+            assert_eq!(failure.cause(), None, "{code}");
         }
-        driver.error_for_code("cuLaunchKernel", 700);
-        driver.error_for_code("cuMemFree_v2", 201);
-        assert!(driver.failure.cause().is_some_and(|cause| cause.contains("cuLaunchKernel (code 700")));
+        failure.note(&driver_error("cuLaunchKernel", 700));
+        failure.note(&driver_error("cuMemFree_v2", 201));
+        assert!(failure.cause().is_some_and(|cause| cause.contains("cuLaunchKernel (code 700")));
+    }
+
+    #[test]
+    fn separate_failure_slots_stay_isolated_per_context() {
+        let first = Failure::default();
+        let second = Failure::default();
+        first.note(&driver_error("cuLaunchKernel", 700));
+        assert!(first.cause().is_some());
+        assert_eq!(second.cause(), None);
     }
 }

@@ -47,10 +47,9 @@ fn serve(mut host: Host) -> (HttpServer, SocketAddr, JoinHandle<Result<()>>) {
 
 #[test]
 fn a_dead_gpu_ends_the_loop_and_running_and_queued_clients_are_told() {
-    for (work, has_drafter) in [(Work::Forward, false), (Work::Sample, false), (Work::Draft, true)] {
+    for (work, drafter) in [(Work::Forward, 0), (Work::Sample, 0), (Work::Draft, 1)] {
         let folder = Folder::new("dead");
-        let mut host = Host::start(&folder, Setup { max_batch: 1, ..PLAIN });
-        host.serve.engine_mut().has_drafter = has_drafter;
+        let mut host = Host::start(&folder, Setup { max_batch: 1, drafter, ..PLAIN });
         let mut active = host.submit(request(&prompt(1, 2), 500));
         assert!(host.turn_until(SOON, |_| !active.poll().tokens.is_empty()));
         let mut queued = host.submit(request(&prompt(2, 2), 5));

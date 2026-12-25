@@ -1,5 +1,6 @@
 use std::io;
 use std::net::TcpStream;
+use std::sync::Arc;
 
 use crate::json::{JsonObject, JsonValue, json_escape};
 
@@ -27,16 +28,20 @@ pub fn answer(writer: &mut TcpStream, body: &[u8], server: Server) -> io::Result
         Ok((str_of(&body, "model").unwrap_or("default").to_string(), request))
     });
     match parsed {
-        Ok((model, request)) => run(writer, request, server, |handle| {
-            let (_, seed) = request_seed(handle.req_id);
-            Messages { seed, model: quoted(&model), stop: None }
-        }),
+        Ok((model, request)) => {
+            let backend = Arc::clone(&server.backend);
+            run(writer, request, server, |handle| {
+                let (_, seed) = request_seed(handle.req_id);
+                let input_tokens = backend.prompt_tokens(handle.req_id).unwrap_or(0);
+                Messages { seed, model: quoted(&model), stop: None, input_tokens }
+            })
+        }
         Err(reason) => Messages::refuse(writer, &Failure::invalid(reason)),
     }
 }
 
 pub fn count(writer: &mut TcpStream, body: &[u8], server: Server) -> io::Result<()> {
-    let request = read_object(body).and_then(|body| translate(&body)?.into_request(server.max_deadline_ms));
+    let request = read_object(body).and_then(|body| translate(&body)?.into_request_for_count(server.max_deadline_ms));
     let counted = match request {
         Ok(request) => server.backend.count_tokens(request).map_err(Failure::from),
         Err(reason) => Err(Failure::invalid(reason)),
@@ -67,7 +72,14 @@ fn translate(body: &JsonObject) -> Parsed<Translated> {
     if let Some(stop) = stop_sequences(body)? {
         fields.push(("stop", stop));
     }
-    let thinking = body.get("thinking").and_then(JsonValue::as_object).and_then(|thinking| str_of(thinking, "type"));
+    let thinking_obj = body.get("thinking").and_then(JsonValue::as_object);
+    if let Some(budget) = thinking_obj.and_then(|thinking| thinking.get("budget_tokens")) {
+        let valid = budget.as_f64().is_some_and(|n| n.is_finite() && n >= 1.0 && n.fract() == 0.0);
+        if !valid {
+            return Err("'thinking.budget_tokens' must be a positive integer".to_string());
+        }
+    }
+    let thinking = thinking_obj.and_then(|thinking| str_of(thinking, "type"));
     let thinking = Some(matches!(thinking, Some("enabled" | "adaptive")));
     Ok(Translated { fields, thinking, default_length: None })
 }
@@ -196,6 +208,7 @@ struct Messages {
     seed: u64,
     model: String,
     stop: Option<String>,
+    input_tokens: usize,
 }
 
 impl Messages {
@@ -259,20 +272,20 @@ fn error_of(failure: &Failure) -> String {
 
 impl Dialect for Messages {
     fn begin(&mut self) -> String {
-        let none = Totals { finish_reason: "stop", prompt_tokens: 0, completion_tokens: 0 };
-        event("message_start", &format!(r#","message":{}"#, self.message("", ("null", "null".to_string()), none)))
+        let initial = Totals { finish_reason: "stop", prompt_tokens: self.input_tokens, completion_tokens: 0 };
+        event("message_start", &format!(r#","message":{}"#, self.message("", ("null", "null".to_string()), initial)))
     }
 
     fn alive(&self) -> String {
         event("ping", "")
     }
 
-    fn opened(&self, at: usize, part: &Part) -> String {
+    fn opened(&mut self, at: usize, part: &Part) -> String {
         let block = self.block(at, part, "");
         event("content_block_start", &format!(r#","index":{at},"content_block":{block}"#))
     }
 
-    fn grew(&self, at: usize, part: &Part, piece: &str) -> String {
+    fn grew(&mut self, at: usize, part: &Part, piece: &str) -> String {
         let piece = quoted(piece);
         delta(at, &match part.kind {
             Kind::Reasoning => format!(r#""type":"thinking_delta","thinking":{piece}"#),
@@ -281,7 +294,7 @@ impl Dialect for Messages {
         })
     }
 
-    fn closed(&self, at: usize, part: &Part) -> String {
+    fn closed(&mut self, at: usize, part: &Part) -> String {
         let signature = match part.kind {
             Kind::Reasoning => delta(at, &format!(r#""type":"signature_delta","signature":"{SIGNATURE}""#)),
             _ => String::new(),
@@ -289,7 +302,7 @@ impl Dialect for Messages {
         signature + &event("content_block_stop", &format!(r#","index":{at}"#))
     }
 
-    fn end(&self, _parts: &[Part], totals: Totals) -> String {
+    fn end(&mut self, _parts: &[Part], totals: Totals) -> String {
         let (reason, stop) = self.ending(totals);
         let fields = format!(r#","delta":{{"stop_reason":{reason},"stop_sequence":{stop}}},"usage":{}"#, usage(totals));
         event("message_delta", &fields) + &event("message_stop", "")
@@ -309,7 +322,7 @@ impl Dialect for Messages {
         self.stop = Some(text.to_string());
     }
 
-    fn failed(&self, failure: &Failure) -> String {
+    fn failed(&mut self, failure: &Failure) -> String {
         event("error", &format!(",{}", error_of(failure)))
     }
 

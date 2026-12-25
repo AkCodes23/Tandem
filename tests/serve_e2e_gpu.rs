@@ -30,8 +30,15 @@ struct Server {
 }
 
 impl Server {
-    fn start() -> Self {
-        assert!(std::path::Path::new(MODEL).exists(), "{MODEL} is missing");
+    fn start() -> Option<Self> {
+        let model_exists = std::path::Path::new(MODEL).exists();
+        if !model_exists {
+            if std::env::var_os("TANDEM_SKIP_MISSING_MODELS").is_some() {
+                eprintln!("skipping test: {MODEL} is missing and TANDEM_SKIP_MISSING_MODELS is set");
+                return None;
+            }
+            panic!("{MODEL} is missing; set TANDEM_SKIP_MISSING_MODELS=1 to skip");
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let worker = thread::spawn(move || match build_loop() {
@@ -55,7 +62,7 @@ impl Server {
         )
         .expect("http server");
         let addr = http.local_addr().to_string();
-        Self { addr, cmd_tx, http, worker: Some(worker) }
+        Some(Self { addr, cmd_tx, http, worker: Some(worker) })
     }
 
     fn stop(mut self) {
@@ -184,7 +191,7 @@ fn sse_deltas(response: &str) -> Vec<String> {
 
 #[test]
 fn concurrent_requests_match_the_same_requests_run_alone() {
-    let server = Server::start();
+    let Some(server) = Server::start() else { return };
     // Four different questions with long, confident answers. Different answers are the point: if
     // the loop handed a sequence another one's logits, the replies would be swapped or garbled,
     // and that shows up within a few tokens. Long answers give many tokens to compare.
@@ -232,7 +239,7 @@ fn concurrent_requests_match_the_same_requests_run_alone() {
 
 #[test]
 fn identical_prompts_in_one_batch_all_agree() {
-    let server = Server::start();
+    let Some(server) = Server::start() else { return };
     // Same prompt on four sockets at once: every reply takes the batched path, so any difference
     // is nondeterminism in the batch itself rather than rounding against the single-row path.
     let raws = vec![post_chat("Count from 1 to 20, separated by commas. Nothing else.", 48); 4];
@@ -246,7 +253,7 @@ fn identical_prompts_in_one_batch_all_agree() {
 
 #[test]
 fn a_shared_prefix_runs_fewer_prefill_rows_the_second_time() {
-    let server = Server::start();
+    let Some(server) = Server::start() else { return };
     // Long enough to fill several 16-token KV blocks, so there is a prefix worth reusing.
     let shared = "In a quiet village high in the mountains there lived an old clockmaker who \
                   repaired every timepiece brought to him, and who told anyone who would listen \
@@ -270,7 +277,7 @@ fn a_shared_prefix_runs_fewer_prefill_rows_the_second_time() {
 
 #[test]
 fn tokens_stream_as_they_are_made_and_a_disconnect_stops_the_work() {
-    let server = Server::start();
+    let Some(server) = Server::start() else { return };
     // Short prompt, long answer: it fits the context and takes hundreds of decode steps, so a
     // server that buffered the whole reply, or ignored the disconnect, would run far more rows.
     let max_tokens: u64 = 600;
@@ -343,7 +350,7 @@ fn first_choice(answer: &str) -> JsonObject {
 
 #[test]
 fn constrained_and_free_requests_share_a_batch() {
-    let server = Server::start();
+    let Some(server) = Server::start() else { return };
     let free = post_chat("Count from 1 to 20, separated by commas. Nothing else.", 48);
     let alone = sse_deltas(&request(&server.addr, &free)).concat();
     let schema = r#"{"type":"object","properties":{"name":{"type":"string","maxLength":30},"age":{"type":"integer","minimum":0,"maximum":120},"color":{"enum":["red","blue"]}},"required":["name","age","color"],"additionalProperties":false}"#;

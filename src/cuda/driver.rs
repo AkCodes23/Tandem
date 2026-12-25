@@ -1,10 +1,13 @@
-use std::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(windows)]
+use std::ffi::c_int;
+use std::ffi::{CStr, c_char, c_void};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use crate::cuda::failure::Failure;
 use crate::error::{Result, TandemError};
 
 pub const CUDA_DRIVER_DLL: &str = "nvcuda.dll";
@@ -68,10 +71,12 @@ pub const CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE: i32 = 36;
 pub const CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH: i32 = 37;
 pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: i32 = 38;
 pub const CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT: i32 = 40;
+pub const CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING: i32 = 41;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
 pub const CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE: i32 = 108;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
@@ -89,21 +94,27 @@ unsafe extern "system" {
 ///
 /// The ANSI entry points read bytes in the system codepage, so a path with non-ASCII characters
 /// does not survive them.
+#[cfg(windows)]
 fn to_wide(text: &std::ffi::OsStr) -> Vec<u16> {
     text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 pub(crate) struct DynamicLibrary {
     handle: *mut c_void,
     name: String,
 }
 
 // SAFETY: Win32 HMODULE handles are process-global identifiers; exported function pointers are immutable.
+#[cfg(windows)]
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
+#[cfg(windows)]
 unsafe impl Send for DynamicLibrary {}
+#[cfg(windows)]
 unsafe impl Sync for DynamicLibrary {}
 
+#[cfg(windows)]
 impl Drop for DynamicLibrary {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -115,6 +126,7 @@ impl Drop for DynamicLibrary {
     }
 }
 
+#[cfg(windows)]
 impl DynamicLibrary {
     pub(crate) fn load(dll_name: &str) -> Result<Self> {
         let wide = to_wide(dll_name.as_ref());
@@ -187,6 +199,32 @@ impl DynamicLibrary {
     }
 }
 
+#[cfg(not(windows))]
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+
+#[cfg(not(windows))]
+pub(crate) enum DynamicLibrary {}
+
+#[cfg(not(windows))]
+impl DynamicLibrary {
+    pub(crate) fn load(dll_name: &str) -> Result<Self> {
+        Err(TandemError::DllLoad {
+            dll: dll_name.to_string(),
+            searched: vec![dll_name.to_string()],
+            os_error: ERROR_MOD_NOT_FOUND,
+            detail: "NVIDIA libraries are loaded only on Windows".to_string(),
+        })
+    }
+
+    pub(crate) fn load_system(dll_name: &str) -> Result<Self> {
+        Self::load(dll_name)
+    }
+
+    pub(crate) unsafe fn symbol<T: Copy>(&self, _symbol: &CStr) -> Result<T> {
+        match *self {}
+    }
+}
+
 pub type CuInitFn = unsafe extern "system" fn(flags: u32) -> i32;
 pub type CuDriverGetVersionFn = unsafe extern "system" fn(driver_version: *mut i32) -> i32;
 pub type CuGetErrorNameFn =
@@ -229,6 +267,8 @@ pub type CuMemGetAllocationGranularityFn =
 pub type CuMemAllocHostV2Fn =
     unsafe extern "system" fn(pp: *mut *mut c_void, bytesize: usize) -> i32;
 pub type CuMemFreeHostFn = unsafe extern "system" fn(p: *mut c_void) -> i32;
+pub type CuMemHostGetDevicePointerV2Fn =
+    unsafe extern "system" fn(pdptr: *mut u64, p: *mut c_void, flags: u32) -> i32;
 pub type CuMemcpyHtoDV2Fn = unsafe extern "system" fn(
     dst_device: u64,
     src_host: *const c_void,
@@ -316,7 +356,6 @@ pub type CuStreamSetAttributeFn =
 
 pub struct CudaDriverApi {
     _lib: DynamicLibrary,
-    pub failure: Failure,
     pub cu_init: CuInitFn,
     pub cu_driver_get_version: CuDriverGetVersionFn,
     pub cu_get_error_name: CuGetErrorNameFn,
@@ -343,6 +382,7 @@ pub struct CudaDriverApi {
     pub cu_mem_get_allocation_granularity: CuMemGetAllocationGranularityFn,
     pub cu_mem_alloc_host_v2: CuMemAllocHostV2Fn,
     pub cu_mem_free_host: CuMemFreeHostFn,
+    pub cu_mem_host_get_device_pointer_v2: CuMemHostGetDevicePointerV2Fn,
     pub cu_memcpy_htod_v2: CuMemcpyHtoDV2Fn,
     pub cu_memcpy_dtoh_v2: CuMemcpyDtoHV2Fn,
     pub cu_memcpy_htod_async_v2: CuMemcpyHtoDAsyncV2Fn,
@@ -416,6 +456,7 @@ impl CudaDriverApi {
                 cu_mem_get_allocation_granularity: lib.symbol(c"cuMemGetAllocationGranularity")?,
                 cu_mem_alloc_host_v2: lib.symbol(c"cuMemAllocHost_v2")?,
                 cu_mem_free_host: lib.symbol(c"cuMemFreeHost")?,
+                cu_mem_host_get_device_pointer_v2: lib.symbol(c"cuMemHostGetDevicePointer_v2")?,
                 cu_memcpy_htod_v2: lib.symbol(c"cuMemcpyHtoD_v2")?,
                 cu_memcpy_dtoh_v2: lib.symbol(c"cuMemcpyDtoH_v2")?,
                 cu_memcpy_htod_async_v2: lib.symbol(c"cuMemcpyHtoDAsync_v2")?,
@@ -445,7 +486,6 @@ impl CudaDriverApi {
                 cu_event_elapsed_time_v2: lib.symbol(c"cuEventElapsedTime_v2")?,
                 cu_event_destroy_v2: lib.symbol(c"cuEventDestroy_v2")?,
                 _lib: lib,
-                failure: Failure::default(),
             }
         };
 
@@ -483,9 +523,7 @@ impl CudaDriverApi {
                 "unknown CUDA driver error".to_string()
             }
         };
-        let error = TandemError::CudaDriver { call, code, name, description };
-        self.failure.note(&error);
-        error
+        TandemError::CudaDriver { call, code, name, description }
     }
 
     pub fn map_alloc_error(&self, code: i32, requested_bytes: usize) -> TandemError {
@@ -547,6 +585,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn missing_symbol_returns_missing_symbol_error() {
         let lib = DynamicLibrary::load("kernel32.dll").expect("kernel32.dll must load on Windows");

@@ -23,9 +23,6 @@ impl<E: StepEngine, K: SavedPrompts<EngineCommand>> ServeLoop<E, K> {
     }
 
     pub(super) fn hold_for_restore(&mut self, mut command: EngineCommand) -> Option<EngineCommand> {
-        if self.engine.has_drafter() {
-            return Some(command);
-        }
         let max_context = self.context_limit();
         let (Some(keeper), EngineCommand::Submit { request, .. }) = (&mut self.keeper, &mut command) else {
             return Some(command);

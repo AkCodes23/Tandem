@@ -1,9 +1,14 @@
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::fs;
 use std::mem::size_of;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
+#[cfg(windows)]
 use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,30 +36,48 @@ const DEFAULT_NVME_BYTES: usize = 256 * MIB;
 const BLOCK_SIZE: u32 = 256;
 const MAX_VRAM_GRID_BLOCKS: usize = 2048;
 const MAX_L2_GRID_BLOCKS: usize = 160;
+#[cfg(windows)]
 const PAGE_ALIGNMENT_BYTES: usize = 4096;
 const NVME_SEQ_CHUNK_BYTES: usize = 4 * MIB;
+#[cfg(windows)]
 const NVME_RAND_CHUNK_BYTES: usize = MIB;
 
 const TINY_INITIAL_F32: f32 = 1.5;
 const TINY_DELTA_F32: f32 = 0.25;
 const CHECKSUM_F64_TOLERANCE: f64 = 1e-3;
 
+#[cfg(windows)]
 const GENERIC_READ: u32 = 0x8000_0000;
+#[cfg(windows)]
 const GENERIC_WRITE: u32 = 0x4000_0000;
+#[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
 const CREATE_ALWAYS: u32 = 2;
+#[cfg(windows)]
 const OPEN_EXISTING: u32 = 3;
+#[cfg(windows)]
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+#[cfg(windows)]
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+#[cfg(windows)]
 const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+#[cfg(windows)]
 const ERROR_IO_PENDING: u32 = 997;
+#[cfg(windows)]
 const MEM_COMMIT: u32 = 0x0000_1000;
+#[cfg(windows)]
 const MEM_RESERVE: u32 = 0x0000_2000;
+#[cfg(windows)]
 const MEM_RELEASE: u32 = 0x0000_8000;
+#[cfg(windows)]
 const PAGE_READWRITE: u32 = 0x04;
+#[cfg(windows)]
 const WAIT_OBJECT_0: u32 = 0x0000_0000;
+#[cfg(windows)]
 const INFINITE: u32 = 0xFFFF_FFFF;
 
+#[cfg(windows)]
 #[repr(C)]
 struct Overlapped {
     internal: usize,
@@ -64,6 +87,7 @@ struct Overlapped {
     h_event: *mut c_void,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
@@ -123,6 +147,7 @@ unsafe extern "system" {
     fn CloseHandle(h_object: *mut c_void) -> i32;
 }
 
+#[cfg(windows)]
 fn invalid_handle_value() -> *mut c_void {
     (-1isize) as *mut c_void
 }
@@ -1138,6 +1163,17 @@ fn sum_u64_stream(slice: &[u64]) -> u64 {
     )
 }
 
+#[cfg(not(windows))]
+fn only_on_windows(context: &'static str) -> TandemError {
+    TandemError::invalid_input(context, "this hardware benchmark runs only on Windows")
+}
+
+#[cfg(not(windows))]
+fn pin_current_thread_to_cpu(_cpu_idx: usize) -> Result<()> {
+    Err(only_on_windows("pin_current_thread_to_cpu"))
+}
+
+#[cfg(windows)]
 fn pin_current_thread_to_cpu(cpu_idx: usize) -> Result<()> {
     if cpu_idx >= usize::BITS as usize {
         return Err(TandemError::invalid_input(
@@ -1329,30 +1365,36 @@ fn run_cpu_pinned_stream(
     compute_stats(metric_name, "GB/s", &collected, true)
 }
 
+#[cfg(windows)]
 struct TempBenchFile {
     path: PathBuf,
 }
 
+#[cfg(windows)]
 impl TempBenchFile {
     fn new(path: PathBuf) -> Self {
         Self { path }
     }
 }
 
+#[cfg(windows)]
 impl Drop for TempBenchFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
+#[cfg(windows)]
 struct Win32Handle(*mut c_void);
 
+#[cfg(windows)]
 impl Win32Handle {
     fn raw(&self) -> *mut c_void {
         self.0
     }
 }
 
+#[cfg(windows)]
 impl Drop for Win32Handle {
     fn drop(&mut self) {
         if !self.0.is_null() && self.0 != invalid_handle_value() {
@@ -1365,11 +1407,13 @@ impl Drop for Win32Handle {
     }
 }
 
+#[cfg(windows)]
 struct AlignedIoBuffer {
     ptr: *mut u8,
     len_bytes: usize,
 }
 
+#[cfg(windows)]
 impl AlignedIoBuffer {
     fn alloc(len_bytes: usize) -> Result<Self> {
         if len_bytes == 0 || len_bytes % PAGE_ALIGNMENT_BYTES != 0 {
@@ -1424,6 +1468,7 @@ impl AlignedIoBuffer {
     }
 }
 
+#[cfg(windows)]
 impl Drop for AlignedIoBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
@@ -1436,6 +1481,7 @@ impl Drop for AlignedIoBuffer {
     }
 }
 
+#[cfg(windows)]
 fn path_to_wide(path: &Path) -> Result<Vec<u16>> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
@@ -1448,10 +1494,12 @@ fn path_to_wide(path: &Path) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
+#[cfg(windows)]
 fn nvme_block_word(block_idx: usize, word_idx: usize) -> u64 {
     (((block_idx as u64) + 1) << 32) ^ (word_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+#[cfg(windows)]
 fn fill_nvme_1m_block(dst: &mut [u8], block_idx: usize) -> u64 {
     let mut sum = 0u64;
     for (word_idx, chunk) in dst.chunks_exact_mut(8).enumerate() {
@@ -1462,6 +1510,7 @@ fn fill_nvme_1m_block(dst: &mut [u8], block_idx: usize) -> u64 {
     sum
 }
 
+#[cfg(windows)]
 fn read_u64_le_at(buf: &[u8], word_idx: usize) -> u64 {
     let off = word_idx * 8;
     u64::from_le_bytes([
@@ -1476,6 +1525,7 @@ fn read_u64_le_at(buf: &[u8], word_idx: usize) -> u64 {
     ])
 }
 
+#[cfg(windows)]
 fn verify_nvme_block_sentinels(context: &'static str, buf: &[u8], first_block_idx: usize) -> Result<()> {
     let blocks_in_buf = buf.len() / NVME_RAND_CHUNK_BYTES;
     let words_per_1m = NVME_RAND_CHUNK_BYTES / 8;
@@ -1492,6 +1542,7 @@ fn verify_nvme_block_sentinels(context: &'static str, buf: &[u8], first_block_id
     Ok(())
 }
 
+#[cfg(windows)]
 fn write_nvme_bench_file(path: &Path, total_bytes: usize) -> Result<Vec<u64>> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1587,6 +1638,7 @@ fn write_nvme_bench_file(path: &Path, total_bytes: usize) -> Result<Vec<u64>> {
     Ok(block_checksums)
 }
 
+#[cfg(windows)]
 fn open_nvme_direct_read(path: &Path) -> Result<Win32Handle> {
     let wide = path_to_wide(path)?;
     // SAFETY: wide is NUL-terminated UTF-16; NO_BUFFERING | OVERLAPPED enables true async Direct I/O.
@@ -1614,6 +1666,7 @@ fn open_nvme_direct_read(path: &Path) -> Result<Win32Handle> {
     Ok(Win32Handle(raw_handle))
 }
 
+#[cfg(windows)]
 struct IoSlot {
     buf: AlignedIoBuffer,
     event: Win32Handle,
@@ -1623,6 +1676,7 @@ struct IoSlot {
     offset_bytes: u64,
 }
 
+#[cfg(windows)]
 impl IoSlot {
     fn new(chunk_bytes: usize, path_str: &str) -> Result<Self> {
         let buf = AlignedIoBuffer::alloc(chunk_bytes)?;
@@ -1657,11 +1711,13 @@ impl IoSlot {
     }
 }
 
+#[cfg(windows)]
 struct IoSlotDrainGuard<'a> {
     file: *mut c_void,
     slots: &'a mut [IoSlot],
 }
 
+#[cfg(windows)]
 impl Drop for IoSlotDrainGuard<'_> {
     fn drop(&mut self) {
         let any_pending = self.slots.iter().any(|s| s.pending);
@@ -1687,11 +1743,13 @@ impl Drop for IoSlotDrainGuard<'_> {
     }
 }
 
+#[cfg(windows)]
 enum SubmitState {
     Pending,
     Completed(u32),
 }
 
+#[cfg(windows)]
 fn submit_overlapped_read(
     file: *mut c_void,
     path_str: &str,
@@ -1764,6 +1822,7 @@ fn submit_overlapped_read(
     }
 }
 
+#[cfg(windows)]
 fn run_nvme_pass(
     metric_name: &'static str,
     file: *mut c_void,
@@ -1937,6 +1996,7 @@ fn run_nvme_pass(
     bytes_per_sec_to_gbs(total_bytes, elapsed_s)
 }
 
+#[cfg(windows)]
 fn verify_full_nvme_chunk(
     context: &'static str,
     buf: &[u8],
@@ -1953,6 +2013,7 @@ fn verify_full_nvme_chunk(
     Ok(())
 }
 
+#[cfg(windows)]
 fn deterministic_permutation(len: usize, seed: u64) -> Vec<usize> {
     let mut order: Vec<usize> = (0..len).collect();
     let mut state = seed | 1;
@@ -1968,6 +2029,12 @@ fn deterministic_permutation(len: usize, seed: u64) -> Vec<usize> {
     order
 }
 
+#[cfg(not(windows))]
+fn bench_nvme_direct_io(_config: &BenchHwConfig) -> Result<Vec<MetricStats>> {
+    Err(only_on_windows("bench_nvme_direct_io"))
+}
+
+#[cfg(windows)]
 fn bench_nvme_direct_io(config: &BenchHwConfig) -> Result<Vec<MetricStats>> {
     let path = config
         .nvme_temp_path

@@ -41,6 +41,14 @@ pub(super) struct Sampled {
 }
 
 impl Session {
+    pub fn draft_budget(&self, room: usize, max_context: usize) -> usize {
+        if self.waits > 0 {
+            return 0;
+        }
+        room.min(self.max_tokens.saturating_sub(self.completion_tokens + 1))
+            .min(max_context.saturating_sub(self.history.len() + 1))
+    }
+
     pub fn report_stop(&self) {
         if let Some(text) = self.stops.matched() {
             let _ = self.events_tx.send(StreamEvent::Stopped { text: text.to_string() });
@@ -108,5 +116,44 @@ impl Session {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sampler::SamplerConfig;
+    use crate::speculative::DraftConfig;
+
+    fn test_session(history_len: usize, completion_tokens: usize, max_tokens: usize) -> Session {
+        let (events_tx, _) = mpsc::channel();
+        Session {
+            sampler: Sampler::new(SamplerConfig::default(), 64).expect("sampler"),
+            budget: None,
+            text: TextStream::new(),
+            stops: StopTexts::new(Vec::new()),
+            history: vec![1; history_len],
+            prompt_tokens: history_len.saturating_sub(completion_tokens),
+            completion_tokens,
+            max_tokens,
+            drafter: Speculator::new(DraftConfig::OFF, false, false),
+            owes_think_open: false,
+            waits: 0,
+            events_tx,
+            asked: None,
+        }
+    }
+
+    #[test]
+    fn draft_budget_reserves_one_slot_for_the_sampled_token_at_max_context() {
+        let max_context = 16;
+        assert_eq!(test_session(16, 0, 32).draft_budget(15, max_context), 0);
+        assert_eq!(test_session(15, 0, 32).draft_budget(15, max_context), 0);
+        assert_eq!(test_session(14, 0, 32).draft_budget(15, max_context), 1);
+        assert_eq!(test_session(10, 0, 32).draft_budget(15, max_context), 5);
+        assert_eq!(test_session(10, 0, 3).draft_budget(15, max_context), 2);
+        let mut waiting = test_session(10, 0, 32);
+        waiting.waits = 1;
+        assert_eq!(waiting.draft_budget(15, max_context), 0);
     }
 }

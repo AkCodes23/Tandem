@@ -18,9 +18,10 @@ use crate::cuda::driver::{
     CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
     CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
     CU_DEVICE_ATTRIBUTE_PCI_BUS_ID, CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID,
-    CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_EVENT_DEFAULT, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-    CU_STREAM_NON_BLOCKING, CUDA_SUCCESS, CudaDriverApi,
+    CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING, CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_EVENT_DEFAULT,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_NON_BLOCKING, CUDA_SUCCESS, CudaDriverApi,
 };
+use crate::cuda::failure::Failure;
 use crate::cuda::nvrtc::{NvrtcCompiler, NvrtcVersion};
 use crate::error::{Result, TandemError};
 
@@ -172,16 +173,36 @@ pub struct SmokeReport {
 
 struct ContextInner {
     driver: Arc<CudaDriverApi>,
+    failure: Failure,
     raw: *mut c_void,
     device: i32,
     ordinal: DeviceOrdinal,
 }
 
 impl ContextInner {
+    fn check(&self, call: &'static str, code: i32) -> Result<()> {
+        if code == CUDA_SUCCESS {
+            return Ok(());
+        }
+        Err(self.error_for_code(call, code))
+    }
+
+    fn error_for_code(&self, call: &'static str, code: i32) -> TandemError {
+        let error = self.driver.error_for_code(call, code);
+        self.failure.note(&error);
+        error
+    }
+
+    fn map_alloc_error(&self, code: i32, requested_bytes: usize) -> TandemError {
+        let error = self.driver.map_alloc_error(code, requested_bytes);
+        self.failure.note(&error);
+        error
+    }
+
     fn make_current(&self) -> Result<()> {
         // SAFETY: self.raw is a live CUcontext owned by this ContextInner.
         let status = unsafe { (self.driver.cu_ctx_set_current)(self.raw) };
-        self.driver.check("cuCtxSetCurrent", status)
+        self.check("cuCtxSetCurrent", status)
     }
 
     fn make_current_best_effort(&self) {
@@ -203,7 +224,7 @@ impl ContextInner {
         if status != CUDA_SUCCESS {
             eprintln!(
                 "warning: {}",
-                self.driver.error_for_code("cuCtxSynchronize", status)
+                self.error_for_code("cuCtxSynchronize", status)
             );
         }
     }
@@ -218,7 +239,7 @@ impl Drop for ContextInner {
             if status != CUDA_SUCCESS {
                 eprintln!(
                     "warning: {}",
-                    self.driver.error_for_code("cuCtxDestroy_v2", status)
+                    self.error_for_code("cuCtxDestroy_v2", status)
                 );
             }
         }
@@ -253,6 +274,7 @@ impl CudaContext {
         Ok(Self {
             inner: Rc::new(ContextInner {
                 driver,
+                failure: Failure::default(),
                 raw: raw_ctx,
                 device,
                 ordinal,
@@ -276,14 +298,14 @@ impl CudaContext {
     }
 
     pub fn failure(&self) -> Option<&str> {
-        self.inner.driver.failure.cause()
+        self.inner.failure.cause()
     }
 
     pub fn synchronize(&self) -> Result<()> {
         self.inner.make_current()?;
         // SAFETY: Context is current on this thread.
         let status = unsafe { (self.inner.driver.cu_ctx_synchronize)() };
-        self.inner.driver.check("cuCtxSynchronize", status)
+        self.inner.check("cuCtxSynchronize", status)
     }
 
     pub fn mem_info(&self) -> Result<VramInfo> {
@@ -292,7 +314,7 @@ impl CudaContext {
         let mut total_bytes: usize = 0;
         // SAFETY: Context is current and out-pointers are valid.
         let status = unsafe { (self.inner.driver.cu_mem_get_info_v2)(&mut free_bytes, &mut total_bytes) };
-        self.inner.driver.check("cuMemGetInfo_v2", status)?;
+        self.inner.check("cuMemGetInfo_v2", status)?;
         Ok(VramInfo {
             free_bytes,
             total_bytes,
@@ -353,7 +375,7 @@ impl DeviceBuffer {
         // SAFETY: Context is current and padded_bytes > 0.
         let status = unsafe { (ctx.inner.driver.cu_mem_alloc_v2)(&mut raw_ptr, padded_bytes) };
         if status != CUDA_SUCCESS {
-            return Err(ctx.inner.driver.map_alloc_error(status, padded_bytes));
+            return Err(ctx.inner.map_alloc_error(status, padded_bytes));
         }
         Ok(Self {
             ctx: Rc::clone(&ctx.inner),
@@ -391,13 +413,11 @@ impl DeviceBuffer {
                 self.len_bytes,
             )
         };
-        self.ctx.driver.check("cuMemcpyHtoD_v2", status)?;
+        self.ctx.check("cuMemcpyHtoD_v2", status)?;
         // SAFETY: Small pageable H2D copies may return after host staging while DMA is still queued
         // on stream 0; synchronizing stream 0 guarantees VRAM visibility to non-blocking streams.
         let sync_status = unsafe { (self.ctx.driver.cu_stream_synchronize)(ptr::null_mut()) };
-        self.ctx
-            .driver
-            .check("cuStreamSynchronize", sync_status)
+        self.ctx.check("cuStreamSynchronize", sync_status)
     }
 
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<()> {
@@ -420,7 +440,7 @@ impl DeviceBuffer {
                 self.len_bytes,
             )
         };
-        self.ctx.driver.check("cuMemcpyDtoH_v2", status)
+        self.ctx.check("cuMemcpyDtoH_v2", status)
     }
 
     /// # Safety
@@ -447,7 +467,7 @@ impl DeviceBuffer {
                 stream.raw,
             )
         };
-        self.ctx.driver.check("cuMemcpyHtoDAsync_v2", status)
+        self.ctx.check("cuMemcpyHtoDAsync_v2", status)
     }
 
     /// # Safety
@@ -475,7 +495,7 @@ impl DeviceBuffer {
                 stream.raw,
             )
         };
-        self.ctx.driver.check("cuMemcpyDtoHAsync_v2", status)
+        self.ctx.check("cuMemcpyDtoHAsync_v2", status)
     }
 
     pub fn copy_f32_from_host(&mut self, src: &[f32]) -> Result<()> {
@@ -500,12 +520,10 @@ impl DeviceBuffer {
                 self.len_bytes,
             )
         };
-        self.ctx.driver.check("cuMemcpyHtoD_v2", status)?;
+        self.ctx.check("cuMemcpyHtoD_v2", status)?;
         // SAFETY: Ensure stream-0 DMA completes so subsequent non-blocking stream kernels see updated VRAM.
         let sync_status = unsafe { (self.ctx.driver.cu_stream_synchronize)(ptr::null_mut()) };
-        self.ctx
-            .driver
-            .check("cuStreamSynchronize", sync_status)
+        self.ctx.check("cuStreamSynchronize", sync_status)
     }
 
     /// # Safety
@@ -537,7 +555,7 @@ impl DeviceBuffer {
                 stream.raw,
             )
         };
-        self.ctx.driver.check("cuMemcpyHtoDAsync_v2", status)
+        self.ctx.check("cuMemcpyHtoDAsync_v2", status)
     }
 
     pub fn copy_f32_to_host(&self, dst: &mut [f32]) -> Result<()> {
@@ -562,19 +580,17 @@ impl DeviceBuffer {
                 self.len_bytes,
             )
         };
-        self.ctx.driver.check("cuMemcpyDtoH_v2", status)
+        self.ctx.check("cuMemcpyDtoH_v2", status)
     }
 
     pub fn memset_u8(&mut self, value: u8) -> Result<()> {
         self.ctx.make_current()?;
         // SAFETY: Context is current and self.ptr owns self.len_bytes of device memory.
         let status = unsafe { (self.ctx.driver.cu_memset_d8_v2)(self.ptr.as_raw(), value, self.len_bytes) };
-        self.ctx.driver.check("cuMemsetD8_v2", status)?;
+        self.ctx.check("cuMemsetD8_v2", status)?;
         // SAFETY: Synchronize stream 0 so non-blocking streams observe zeroed/filled bytes.
         let sync_status = unsafe { (self.ctx.driver.cu_stream_synchronize)(ptr::null_mut()) };
-        self.ctx
-            .driver
-            .check("cuStreamSynchronize", sync_status)
+        self.ctx.check("cuStreamSynchronize", sync_status)
     }
 
     pub fn memset_u32(&mut self, value: u32) -> Result<()> {
@@ -591,12 +607,10 @@ impl DeviceBuffer {
         self.ctx.make_current()?;
         // SAFETY: Context is current, cuMemAlloc_v2 is 256-byte aligned, and count * 4 == self.len_bytes.
         let status = unsafe { (self.ctx.driver.cu_memset_d32_v2)(self.ptr.as_raw(), value, count) };
-        self.ctx.driver.check("cuMemsetD32_v2", status)?;
+        self.ctx.check("cuMemsetD32_v2", status)?;
         // SAFETY: Synchronize stream 0 so non-blocking streams observe updated bytes.
         let sync_status = unsafe { (self.ctx.driver.cu_stream_synchronize)(ptr::null_mut()) };
-        self.ctx
-            .driver
-            .check("cuStreamSynchronize", sync_status)
+        self.ctx.check("cuStreamSynchronize", sync_status)
     }
 
     /// # Safety
@@ -627,13 +641,14 @@ impl DeviceBuffer {
                 stream.raw,
             )
         };
-        self.ctx.driver.check("cuMemcpyDtoDAsync_v2", status)
+        self.ctx.check("cuMemcpyDtoDAsync_v2", status)
     }
 }
 
 pub struct PinnedHostBuffer {
     ctx: Rc<ContextInner>,
     ptr: *mut u8,
+    device_ptr: DevicePtr,
     len_bytes: usize,
     _not_send_sync: PhantomData<*mut ()>,
 }
@@ -647,10 +662,21 @@ impl PinnedHostBuffer {
             ));
         }
         ctx.inner.make_current()?;
+        let uva = query_device_attribute(
+            &ctx.inner.driver,
+            ctx.inner.device,
+            CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING,
+        )?;
+        if uva == 0 {
+            return Err(TandemError::invalid_input(
+                "PinnedHostBuffer::alloc",
+                "CUDA device does not support unified virtual addressing (UVA)",
+            ));
+        }
         let mut raw_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: Context is current and len_bytes > 0.
         let status = unsafe { (ctx.inner.driver.cu_mem_alloc_host_v2)(&mut raw_ptr, len_bytes) };
-        ctx.inner.driver.check("cuMemAllocHost_v2", status)?;
+        ctx.inner.check("cuMemAllocHost_v2", status)?;
         if raw_ptr.is_null() {
             return Err(TandemError::CudaDriver {
                 call: "cuMemAllocHost_v2",
@@ -658,6 +684,17 @@ impl PinnedHostBuffer {
                 name: "CUDA_ERROR_NULL_POINTER".to_string(),
                 description: "cuMemAllocHost_v2 succeeded but returned a null pointer".to_string(),
             });
+        }
+        let mut dev_ptr_raw: u64 = 0;
+        // SAFETY: raw_ptr was just allocated by cuMemAllocHost_v2 on the active context.
+        let dev_status = unsafe {
+            (ctx.inner.driver.cu_mem_host_get_device_pointer_v2)(&mut dev_ptr_raw, raw_ptr, 0)
+        };
+        if dev_status != CUDA_SUCCESS {
+            unsafe {
+                let _ = (ctx.inner.driver.cu_mem_free_host)(raw_ptr);
+            }
+            return Err(ctx.inner.error_for_code("cuMemHostGetDevicePointer_v2", dev_status));
         }
         let byte_ptr = raw_ptr.cast::<u8>();
         // SAFETY: raw_ptr owns len_bytes writable bytes; zero-initializing ensures slices never read uninit memory.
@@ -667,6 +704,7 @@ impl PinnedHostBuffer {
         Ok(Self {
             ctx: Rc::clone(&ctx.inner),
             ptr: byte_ptr,
+            device_ptr: DevicePtr(dev_ptr_raw),
             len_bytes,
             _not_send_sync: PhantomData,
         })
@@ -685,7 +723,7 @@ impl PinnedHostBuffer {
     }
 
     pub fn device_ptr(&self) -> DevicePtr {
-        DevicePtr(self.ptr as u64)
+        self.device_ptr
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -709,7 +747,7 @@ impl Drop for PinnedHostBuffer {
             if status != CUDA_SUCCESS {
                 eprintln!(
                     "warning: {}",
-                    self.ctx.driver.error_for_code("cuMemFreeHost", status)
+                    self.ctx.error_for_code("cuMemFreeHost", status)
                 );
             }
             self.ptr = ptr::null_mut();
@@ -726,7 +764,7 @@ impl Drop for DeviceBuffer {
             if status != CUDA_SUCCESS {
                 eprintln!(
                     "warning: {}",
-                    self.ctx.driver.error_for_code("cuMemFree_v2", status)
+                    self.ctx.error_for_code("cuMemFree_v2", status)
                 );
             }
             self.ptr = DevicePtr::null();
@@ -746,7 +784,7 @@ impl CudaStream {
         let mut raw: *mut c_void = ptr::null_mut();
         // SAFETY: Context is current and raw is a valid out-pointer.
         let status = unsafe { (ctx.inner.driver.cu_stream_create)(&mut raw, CU_STREAM_NON_BLOCKING) };
-        ctx.inner.driver.check("cuStreamCreate", status)?;
+        ctx.inner.check("cuStreamCreate", status)?;
         Ok(Self {
             ctx: Rc::clone(&ctx.inner),
             raw,
@@ -754,11 +792,15 @@ impl CudaStream {
         })
     }
 
+    pub fn context_handle(&self) -> *mut c_void {
+        self.ctx.raw
+    }
+
     pub fn synchronize(&self) -> Result<()> {
         self.ctx.make_current()?;
         // SAFETY: self.raw is a live CUstream on self.ctx.
         let status = unsafe { (self.ctx.driver.cu_stream_synchronize)(self.raw) };
-        self.ctx.driver.check("cuStreamSynchronize", status)
+        self.ctx.check("cuStreamSynchronize", status)
     }
 
     pub fn wait(&self, event: &CudaEvent) -> Result<()> {
@@ -767,7 +809,7 @@ impl CudaStream {
         // SAFETY: Stream and event belong to the same active context. An event that was never
         // recorded counts as finished.
         let status = unsafe { (self.ctx.driver.cu_stream_wait_event)(self.raw, event.raw, 0) };
-        self.ctx.driver.check("cuStreamWaitEvent", status)
+        self.ctx.check("cuStreamWaitEvent", status)
     }
 
     pub fn raw(&self) -> *mut c_void {
@@ -786,9 +828,7 @@ impl CudaStream {
                 CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
             )
         };
-        self.ctx
-            .driver
-            .check("cuStreamBeginCapture_v2", begin_status)?;
+        self.ctx.check("cuStreamBeginCapture_v2", begin_status)?;
 
         let record_result = record_fn(self);
 
@@ -814,7 +854,7 @@ impl CudaStream {
                     let _ = (self.ctx.driver.cu_graph_destroy)(raw_graph);
                 }
             }
-            return Err(self.ctx.driver.error_for_code("cuStreamEndCapture", end_status));
+            return Err(self.ctx.error_for_code("cuStreamEndCapture", end_status));
         }
 
         if raw_graph.is_null() {
@@ -837,7 +877,6 @@ impl CudaStream {
             }
             return Err(self
                 .ctx
-                .driver
                 .error_for_code("cuGraphInstantiateWithFlags", inst_status));
         }
 
@@ -866,7 +905,7 @@ impl CapturedGraph {
         self.ctx.make_current()?;
         // SAFETY: Context is active, exec and stream belong to the same context, and caller ensures buffer lifetimes.
         let status = unsafe { (self.ctx.driver.cu_graph_launch)(self.exec, stream.raw) };
-        self.ctx.driver.check("cuGraphLaunch", status)
+        self.ctx.check("cuGraphLaunch", status)
     }
 }
 
@@ -879,7 +918,7 @@ impl Drop for CapturedGraph {
             if status != CUDA_SUCCESS {
                 eprintln!(
                     "warning: {}",
-                    self.ctx.driver.error_for_code("cuGraphExecDestroy", status)
+                    self.ctx.error_for_code("cuGraphExecDestroy", status)
                 );
             }
             self.exec = ptr::null_mut();
@@ -890,7 +929,7 @@ impl Drop for CapturedGraph {
             if status != CUDA_SUCCESS {
                 eprintln!(
                     "warning: {}",
-                    self.ctx.driver.error_for_code("cuGraphDestroy", status)
+                    self.ctx.error_for_code("cuGraphDestroy", status)
                 );
             }
             self.graph = ptr::null_mut();
@@ -907,7 +946,7 @@ impl Drop for CudaStream {
             if status != CUDA_SUCCESS {
                 eprintln!(
                     "warning: {}",
-                    self.ctx.driver.error_for_code("cuStreamDestroy_v2", status)
+                    self.ctx.error_for_code("cuStreamDestroy_v2", status)
                 );
             }
             self.raw = ptr::null_mut();
@@ -927,7 +966,7 @@ impl CudaEvent {
         let mut raw: *mut c_void = ptr::null_mut();
         // SAFETY: CU_EVENT_DEFAULT enables GPU timing for cuEventElapsedTime_v2.
         let status = unsafe { (ctx.inner.driver.cu_event_create)(&mut raw, CU_EVENT_DEFAULT) };
-        ctx.inner.driver.check("cuEventCreate", status)?;
+        ctx.inner.check("cuEventCreate", status)?;
         Ok(Self {
             ctx: Rc::clone(&ctx.inner),
             raw,
@@ -945,14 +984,14 @@ impl CudaEvent {
             // buffer, so drain the stream before reporting the failure.
             let _ = stream.synchronize();
         }
-        self.ctx.driver.check("cuEventRecord", status)
+        self.ctx.check("cuEventRecord", status)
     }
 
     pub fn synchronize(&self) -> Result<()> {
         self.ctx.make_current()?;
         // SAFETY: self.raw is a live CUevent on self.ctx.
         let status = unsafe { (self.ctx.driver.cu_event_synchronize)(self.raw) };
-        self.ctx.driver.check("cuEventSynchronize", status)
+        self.ctx.check("cuEventSynchronize", status)
     }
 
     pub fn elapsed_ms_since(&self, start: &CudaEvent) -> Result<f32> {
@@ -962,7 +1001,7 @@ impl CudaEvent {
         // SAFETY: Both events belong to the same live context.
         let status =
             unsafe { (self.ctx.driver.cu_event_elapsed_time_v2)(&mut elapsed_ms, start.raw, self.raw) };
-        self.ctx.driver.check("cuEventElapsedTime_v2", status)?;
+        self.ctx.check("cuEventElapsedTime_v2", status)?;
         Ok(elapsed_ms)
     }
 }
@@ -976,7 +1015,7 @@ impl Drop for CudaEvent {
             if status != CUDA_SUCCESS {
                 eprintln!(
                     "warning: {}",
-                    self.ctx.driver.error_for_code("cuEventDestroy_v2", status)
+                    self.ctx.error_for_code("cuEventDestroy_v2", status)
                 );
             }
             self.raw = ptr::null_mut();
@@ -999,7 +1038,7 @@ impl Drop for ModuleInner {
             if status != CUDA_SUCCESS {
                 eprintln!(
                     "warning: {}",
-                    self.ctx.driver.error_for_code("cuModuleUnload", status)
+                    self.ctx.error_for_code("cuModuleUnload", status)
                 );
             }
             self.raw = ptr::null_mut();
@@ -1033,7 +1072,7 @@ impl CudaModule {
         let status = unsafe {
             (ctx.inner.driver.cu_module_load_data)(&mut raw, ptx_c.as_ptr().cast::<c_void>())
         };
-        ctx.inner.driver.check("cuModuleLoadData", status)?;
+        ctx.inner.check("cuModuleLoadData", status)?;
 
         Ok(Self {
             inner: Rc::new(ModuleInner {
@@ -1064,7 +1103,7 @@ impl CudaModule {
         let status = unsafe {
             (self.inner.ctx.driver.cu_module_get_function)(&mut raw, self.inner.raw, name_c.as_ptr())
         };
-        self.inner.ctx.driver.check("cuModuleGetFunction", status)?;
+        self.inner.ctx.check("cuModuleGetFunction", status)?;
 
         Ok(CudaFunction {
             module: Rc::clone(&self.inner),
@@ -1122,7 +1161,7 @@ impl CudaFunction {
                 ptr::null_mut(),
             )
         };
-        self.module.ctx.driver.check("cuLaunchKernel", status)
+        self.module.ctx.check("cuLaunchKernel", status)
     }
 }
 

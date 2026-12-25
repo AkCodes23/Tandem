@@ -195,7 +195,6 @@ fn unsupported_and_impossible_schemas_are_refused_with_a_reason() {
         (r#"{"type":"string","pattern":"a+"}"#, "'pattern' at '#'"),
         (r#"{"type":"object","properties":{"x":{"type":"string","format":"uri"}}}"#, "'format' at '#/properties/x'"),
         (r#"{"type":"number","minimum":0}"#, "'minimum' on type 'number'"),
-        (r#"{"oneOf":[{"type":"string"}]}"#, "'oneOf'"),
         (r#"{"allOf":[{"type":"string"},{"minLength":1}]}"#, "'allOf'"),
         (r#"{"type":"object","anyOf":[{"required":["a"]}]}"#, "'anyOf' next to"),
         (r#"{"type":"date"}"#, "unknown type 'date'"),

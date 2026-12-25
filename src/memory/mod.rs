@@ -16,7 +16,8 @@ pub use pinned_pool::{
     PinnedRingPool, PinnedSlot, PinnedSlots, PinnedStagingCursor, plan_staging_ring_bytes, validate_pinned_cap,
 };
 pub use tiered::{DenseSplitPlan, LayerPlacement, plan_dense_split};
+pub use crate::tensor::GPU_ALIGNMENT_BYTES;
 pub use vram_arena::{
-    ArenaSlice, ArenaStats, GPU_ALIGNMENT_BYTES, VramArena, align_up,
+    ArenaSlice, ArenaStats, VramArena, align_up,
     configure_l2_persisting_window, reset_l2_persisting_window,
 };

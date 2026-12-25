@@ -1,4 +1,7 @@
 use std::fs::File;
+#[cfg(not(windows))]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -21,11 +24,21 @@ impl ReadBuffer for PinnedSlot {
     }
 }
 
+#[cfg(windows)]
+fn read_at(file: &File, dst: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    file.seek_read(dst, offset)
+}
+
+#[cfg(not(windows))]
+fn read_at(file: &File, dst: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    file.read_at(dst, offset)
+}
+
 pub fn read_exact_at(file: &File, path: &Path, offset: u64, dst: &mut [u8]) -> Result<()> {
     let mut done = 0usize;
     while done < dst.len() {
         let at = offset + done as u64;
-        match file.seek_read(&mut dst[done..], at) {
+        match read_at(file, &mut dst[done..], at) {
             Ok(0) => {
                 let left = dst.len() - done;
                 return Err(TandemError::invalid_input(

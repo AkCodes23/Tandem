@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -40,6 +41,9 @@ pub const KEY: StoreKey = StoreKey {
     gpu_layers: 8,
     kv_values_per_token: 9,
     block_bytes: BLOCK_BYTES as u64,
+    drafter_bytes: 0,
+    drafter_modified: 0,
+    drafter_content: 0,
 };
 const MAX_CONTEXT: usize = 2048;
 const UNWRITTEN: u32 = u32::MAX;
@@ -70,8 +74,10 @@ impl Drop for Folder {
     }
 }
 
+#[cfg(windows)]
 pub struct ReadOnly(PathBuf);
 
+#[cfg(windows)]
 impl ReadOnly {
     pub fn new(dir: &Path) -> Self {
         let this = Self(dir.to_path_buf());
@@ -85,6 +91,7 @@ impl ReadOnly {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ReadOnly {
     fn drop(&mut self) {
         self.icacls(&["/remove:d", "*S-1-1-0"]);
@@ -179,7 +186,7 @@ pub struct FakeEngine {
     cells: Vec<[u32; KV_BLOCK_SIZE]>,
     draft_cells: Vec<[u32; KV_BLOCK_SIZE]>,
     next: Vec<u32>,
-    pub has_drafter: bool,
+    has_drafter: bool,
     pub drafted_blocks: usize,
     pub delay: Duration,
     pub visits: usize,
@@ -206,7 +213,7 @@ fn cell_of(digest: u64, token: u32) -> u32 {
 }
 
 impl FakeEngine {
-    fn new(blocks: usize) -> Self {
+    fn new(blocks: usize, has_drafter: bool) -> Self {
         let config = KvConfig { num_layers: 2, num_kv_heads: 2, head_dim: 64, dtype: DType::F16 };
         let mut token_types = vec![TokenType::UserDefined; VOCAB];
         token_types.push(TokenType::Control);
@@ -233,7 +240,7 @@ impl FakeEngine {
             cells: vec![[UNWRITTEN; KV_BLOCK_SIZE]; blocks],
             draft_cells: vec![[UNWRITTEN; KV_BLOCK_SIZE]; blocks],
             next: Vec::new(),
-            has_drafter: false,
+            has_drafter,
             drafted_blocks: 0,
             delay: Duration::ZERO,
             visits: 0,
@@ -272,6 +279,10 @@ impl FakeEngine {
                 token => Ok(extend(digest, token)),
             }
         })
+    }
+
+    fn planes(&self) -> usize {
+        1 + usize::from(self.has_drafter)
     }
 
     fn next_token(&self, row: &BatchRow) -> Result<u32> {
@@ -354,23 +365,30 @@ impl StepEngine for FakeEngine {
 
 impl KvBlockIo for FakeEngine {
     fn block_bytes(&self) -> usize {
-        BLOCK_BYTES
+        self.planes() * BLOCK_BYTES
     }
 
     fn copy_out(&mut self, window: SegmentWindow, blocks: &[BlockId], payload: &mut [u8]) -> Result<()> {
         self.attempt(Work::Save)?;
         let (cells, _) = payload.as_chunks_mut::<4>();
-        for (block, out) in blocks.iter().zip(cells[window.first * KV_BLOCK_SIZE..].chunks_mut(KV_BLOCK_SIZE)) {
-            let tokens = self.cells[block.0 as usize];
-            out.iter_mut().zip(tokens).for_each(|(out, token)| *out = token.to_le_bytes());
+        for (plane, held) in [&self.cells, &self.draft_cells].into_iter().take(self.planes()).enumerate() {
+            let first = plane * window.segment_blocks + window.first;
+            for (block, out) in blocks.iter().zip(cells[first * KV_BLOCK_SIZE..].chunks_mut(KV_BLOCK_SIZE)) {
+                let tokens = held[block.0 as usize];
+                out.iter_mut().zip(tokens).for_each(|(out, token)| *out = token.to_le_bytes());
+            }
         }
         Ok(())
     }
 
     fn copy_in(&mut self, window: SegmentWindow, blocks: &[BlockId], payload: &[u8]) -> Result<()> {
         let (cells, _) = payload.as_chunks::<4>();
-        for (block, tokens) in blocks.iter().zip(cells[window.first * KV_BLOCK_SIZE..].chunks(KV_BLOCK_SIZE)) {
-            self.cells[block.0 as usize] = std::array::from_fn(|i| u32::from_le_bytes(tokens[i]));
+        let planes = self.planes();
+        for (plane, held) in [&mut self.cells, &mut self.draft_cells].into_iter().take(planes).enumerate() {
+            let first = plane * window.segment_blocks + window.first;
+            for (block, tokens) in blocks.iter().zip(cells[first * KV_BLOCK_SIZE..].chunks(KV_BLOCK_SIZE)) {
+                held[block.0 as usize] = std::array::from_fn(|i| u32::from_le_bytes(tokens[i]));
+            }
         }
         Ok(())
     }
@@ -384,6 +402,14 @@ pub struct Setup {
     pub deadline_ms: u64,
     pub max_batch: usize,
     pub max_queue: usize,
+    pub drafter: u64,
+}
+
+impl Setup {
+    fn key(&self) -> StoreKey {
+        let planes = 1 + u64::from(self.drafter > 0);
+        StoreKey { drafter_content: self.drafter, block_bytes: planes * KEY.block_bytes, ..KEY }
+    }
 }
 
 pub const PLAIN: Setup = Setup {
@@ -393,6 +419,7 @@ pub const PLAIN: Setup = Setup {
     deadline_ms: 60_000,
     max_batch: 8,
     max_queue: 32,
+    drafter: 0,
 };
 
 pub type FakeKeeper = PromptKeeper<EngineCommand, HeapBuffers>;
@@ -408,11 +435,12 @@ pub fn keeper(dir: &Path, setup: Setup, disk: &FakeDisk) -> FakeKeeper {
     let disk = disk.clone();
     let owner = OwnerOnly::current_user().expect("user");
     let read = move |plan: &SegmentPlan, used: SystemTime, buffer: &mut [u8]| disk.read(plan, used, buffer);
+    let key = setup.key();
     PromptKeeper::with_parts(
         SegmentDisk::start_with(owner, 4, read).expect("disk threads"),
-        HeapBuffers::new(4, setup.segment_blocks * BLOCK_BYTES),
-        SegmentIndex::scan(dir, KEY, setup.limit_bytes).expect("scan"),
-        KEY,
+        HeapBuffers::new(4, setup.segment_blocks * key.block_bytes as usize),
+        SegmentIndex::scan(dir, key, setup.limit_bytes).expect("scan"),
+        key,
         setup.segment_blocks,
     )
 }
@@ -432,7 +460,7 @@ pub fn serve_loop(setup: Setup) -> ServeLoop<FakeEngine> {
     });
     let config =
         LoopConfig { max_context: MAX_CONTEXT, default_deadline_ms: setup.deadline_ms, ..LoopConfig::default() };
-    ServeLoop::new(FakeEngine::new(setup.kv_blocks), batcher.expect("batcher"), config)
+    ServeLoop::new(FakeEngine::new(setup.kv_blocks, setup.drafter > 0), batcher.expect("batcher"), config)
 }
 
 pub fn request(prompt: &[u32], max_tokens: usize) -> CompletionRequest {

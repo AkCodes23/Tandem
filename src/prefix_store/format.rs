@@ -3,14 +3,14 @@ use crate::kv_cache::KV_BLOCK_SIZE;
 use crate::prefix_store::checksum::Checksum;
 
 const MAGIC: [u8; 8] = *b"TNDMKV\r\n";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 #[cfg(test)]
 const VERSION_AT: usize = 8;
 const CONTEXT: &str = "prefix_store::format";
 
 pub const MAX_SEGMENT_BLOCKS: usize = 64;
 const MAX_END_BLOCK: usize = 1 << 16;
-const KEY_WORDS: usize = 9;
+const KEY_WORDS: usize = 12;
 const CHECKSUM_AT: usize = 8 + 4 + 4 + KEY_WORDS * 8 + 8 + 8;
 pub const PREAMBLE_BYTES: usize = CHECKSUM_AT + 8;
 const HEAD_ALIGN: usize = 4096;
@@ -28,6 +28,9 @@ pub struct StoreKey {
     pub gpu_layers: u64,
     pub kv_values_per_token: u64,
     pub block_bytes: u64,
+    pub drafter_bytes: u64,
+    pub drafter_modified: u64,
+    pub drafter_content: u64,
 }
 
 impl StoreKey {
@@ -42,6 +45,9 @@ impl StoreKey {
             self.gpu_layers,
             self.kv_values_per_token,
             self.block_bytes,
+            self.drafter_bytes,
+            self.drafter_modified,
+            self.drafter_content,
         ]
     }
 
@@ -56,6 +62,9 @@ impl StoreKey {
             gpu_layers,
             kv_values_per_token,
             block_bytes,
+            drafter_bytes,
+            drafter_modified,
+            drafter_content,
         ] = words;
         Self {
             model_bytes,
@@ -67,6 +76,21 @@ impl StoreKey {
             gpu_layers,
             kv_values_per_token,
             block_bytes,
+            drafter_bytes,
+            drafter_modified,
+            drafter_content,
+        }
+    }
+
+    pub fn of_any_setting(&self) -> Self {
+        Self {
+            kv_dtype: 0,
+            gpu_layers: 0,
+            block_bytes: 0,
+            drafter_bytes: 0,
+            drafter_modified: 0,
+            drafter_content: 0,
+            ..*self
         }
     }
 
@@ -289,18 +313,20 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_written_before_the_keys_were_rotated_is_refused() {
+    fn a_prompt_written_in_an_older_format_is_refused() {
         let header = header(28, 5);
         let right = header.file_bytes();
-        let mut bytes = header.encode().expect("encode");
-        bytes[VERSION_AT..VERSION_AT + 4].copy_from_slice(&3u32.to_le_bytes());
-        let mut unsigned = bytes.clone();
-        unsigned[CHECKSUM_AT..PREAMBLE_BYTES].fill(0);
-        let checksum = Checksum::of(&unsigned);
-        bytes[CHECKSUM_AT..PREAMBLE_BYTES].copy_from_slice(&checksum.to_le_bytes());
+        for version in 1..FORMAT_VERSION {
+            let mut bytes = header.encode().expect("encode");
+            bytes[VERSION_AT..VERSION_AT + 4].copy_from_slice(&version.to_le_bytes());
+            let mut unsigned = bytes.clone();
+            unsigned[CHECKSUM_AT..PREAMBLE_BYTES].fill(0);
+            let checksum = Checksum::of(&unsigned);
+            bytes[CHECKSUM_AT..PREAMBLE_BYTES].copy_from_slice(&checksum.to_le_bytes());
 
-        assert!(Preamble::parse(&bytes, right).is_err());
-        assert!(SegmentHeader::decode(&bytes, right).is_err());
+            assert!(Preamble::parse(&bytes, right).is_err(), "version {version}");
+            assert!(SegmentHeader::decode(&bytes, right).is_err(), "version {version}");
+        }
     }
 
     #[test]

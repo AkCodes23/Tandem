@@ -23,6 +23,7 @@ const TYPE_KEYWORDS: [&str; 14] = [
     "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "allOf",
 ];
 const TYPE_NAMES: [&str; 7] = ["object", "array", "string", "number", "integer", "boolean", "null"];
+const FORMS: [&str; 5] = ["$ref", "const", "enum", "anyOf", "oneOf"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leniency {
@@ -230,7 +231,6 @@ impl Compiler<'_> {
 
     fn check_keywords(&mut self, schema: &JsonObject, path: &Path) -> Compiled<()> {
         self.charge(schema.len(), path)?;
-        const FORMS: [&str; 4] = ["$ref", "const", "enum", "anyOf"];
         for (keyword, value) in schema.iter() {
             if ["type", "required"].contains(&keyword) {
                 self.charge(value.as_array().map_or(0, <[JsonValue]>::len), path)?;
@@ -246,7 +246,7 @@ impl Compiler<'_> {
     fn check_alone(&mut self, schema: &JsonObject, form: &str, path: &Path) -> Compiled<()> {
         let siblings = schema.iter().map(|(keyword, _)| keyword).filter(|&keyword| {
             let filters_values = keyword == "type" && form != "$ref";
-            let known = TYPE_KEYWORDS.contains(&keyword) || ["$ref", "const", "enum", "anyOf"].contains(&keyword);
+            let known = TYPE_KEYWORDS.contains(&keyword) || FORMS.contains(&keyword);
             keyword != form && known && !filters_values
         });
         for sibling in siblings.map(str::to_string).collect::<Vec<_>>() {
@@ -544,5 +544,39 @@ fn required_names<'a>(schema: &'a JsonObject, path: &Path) -> Compiled<Vec<&'a s
             Ok(names.into_iter().filter(|name| seen.insert(*name)).collect())
         }
         None => fail(path, "'required' must be an array of strings"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse_json;
+
+    #[test]
+    fn valid_one_of_compiles_without_relaxation_in_strict_and_relaxed_modes() {
+        let schema = parse_json(r#"{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]},{"type":"object","properties":{"b":{"type":"integer"}},"required":["b"]}]}"#).unwrap();
+        for leniency in [Leniency::Strict, Leniency::Relaxed] {
+            let mut builder = GrammarBuilder::default();
+            let mut relaxed = Vec::new();
+            assert!(compile_schema(&mut builder, &schema, leniency, &mut relaxed).is_ok(), "{leniency:?}");
+            assert!(relaxed.is_empty(), "{leniency:?}: {relaxed:?}");
+        }
+    }
+
+    #[test]
+    fn one_of_next_to_ref_or_type_is_refused_in_strict_and_noted_in_relaxed() {
+        for raw in [
+            r#"{"oneOf":[{"type":"string"}],"type":"string"}"#,
+            r##"{"$defs":{"s":{"type":"string"}},"$ref":"#/$defs/s","oneOf":[{"type":"string"}]}"##,
+            r#"{"const":1,"oneOf":[{"type":"integer"}]}"#,
+        ] {
+            let schema = parse_json(raw).unwrap();
+            let mut builder = GrammarBuilder::default();
+            let mut relaxed = Vec::new();
+            assert!(compile_schema(&mut builder, &schema, Leniency::Strict, &mut relaxed).is_err(), "{raw}");
+            let mut builder = GrammarBuilder::default();
+            assert!(compile_schema(&mut builder, &schema, Leniency::Relaxed, &mut relaxed).is_ok(), "{raw}");
+            assert!(!relaxed.is_empty(), "{raw}");
+        }
     }
 }

@@ -1,11 +1,39 @@
 # TANDEM Inference Engine release packager (PowerShell 5.1 compatible).
-# Builds release binary, enforces a size limit of 8 MiB, stages bundle under
-# dist\tandem-v0.2.0-win-x64\, writes SHA256SUMS.txt, and creates the .zip archive.
+# Parses version from Cargo.toml, verifies docs match and git tree is clean
+# (unless -AllowDirty is passed), builds release binary, enforces a size limit
+# of 8 MiB, stages bundle under dist\tandem-v<version>-win-x64\, writes
+# SHA256SUMS.txt, and creates the .zip archive.
+
+param(
+    [switch]$AllowDirty
+)
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$BundleName = "tandem-v0.2.0-win-x64"
+$CargoTomlPath = Join-Path $RepoRoot "Cargo.toml"
+if (-not (Test-Path -LiteralPath $CargoTomlPath)) {
+    throw "Cargo.toml not found at $CargoTomlPath"
+}
+$CargoToml = Get-Content -LiteralPath $CargoTomlPath -Raw
+if ($CargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+    throw "Could not parse package version from $CargoTomlPath"
+}
+$Version = $Matches[1]
+
+# Fail if key docs do not reference the Cargo.toml version.
+foreach ($DocRel in @("README.md", "docs/README.md", "CHANGELOG.md")) {
+    $DocPath = Join-Path $RepoRoot $DocRel
+    if (-not (Test-Path -LiteralPath $DocPath)) {
+        throw "Required doc missing: $DocPath"
+    }
+    $DocText = Get-Content -LiteralPath $DocPath -Raw
+    if (-not $DocText.Contains($Version)) {
+        throw "Version mismatch: $DocRel does not contain '$Version' from Cargo.toml"
+    }
+}
+
+$BundleName = "tandem-v$Version-win-x64"
 $DistRoot = Join-Path $RepoRoot "dist"
 $StageDir = Join-Path $DistRoot $BundleName
 $ZipPath = Join-Path $DistRoot ($BundleName + ".zip")
@@ -15,6 +43,16 @@ Write-Host "=== TANDEM Release Packaging ($BundleName) ==="
 
 Push-Location $RepoRoot
 try {
+    if (-not $AllowDirty) {
+        $Dirty = & git status --porcelain
+        if ($LASTEXITCODE -ne 0) {
+            throw "git status failed with exit code $LASTEXITCODE"
+        }
+        if ($Dirty) {
+            throw "Working tree is dirty. Commit or stash changes, or pass -AllowDirty to override."
+        }
+    }
+
     # 1. Build release binary
     Write-Host "[1/5] Running cargo build --release..."
     & cargo build --release

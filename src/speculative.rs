@@ -5,11 +5,13 @@
 
 mod choice;
 mod costs;
+mod together;
 
 use std::collections::HashMap;
 
 pub use choice::{RoundLimits, Speculator};
 pub use costs::{PassCosts, PassSize};
+pub use together::{Member, SharedLimits, propose_together};
 
 const KEY_TOKENS: usize = 2;
 const MAX_CANDIDATES: usize = 32;
@@ -191,16 +193,15 @@ impl NgramSpeculator {
         (continuation(history, found.end, budget), chance)
     }
 
-    fn continued(&self, text: &[u32], tokens: usize, least_match: usize) -> Option<(Vec<u32>, f32)> {
-        let found = self.longest_match(text).filter(|found| found.len >= least_match)?;
-        Some((continuation(text, found.end, tokens), self.odds[match_class(found.len)].chance()))
-    }
-
     pub fn record(&mut self, drafted: usize, accepted: usize) {
         self.rounds += 1;
         self.drafted += drafted as u64;
         self.accepted += accepted as u64;
-        self.odds[self.drafted_class] = self.odds[self.drafted_class].after_round(drafted, accepted);
+        self.score(self.drafted_class, drafted, accepted);
+    }
+
+    fn score(&mut self, class: usize, drafted: usize, accepted: usize) {
+        self.odds[class] = self.odds[class].after_round(drafted, accepted);
     }
 
     fn longest_match(&self, history: &[u32]) -> Option<Match> {

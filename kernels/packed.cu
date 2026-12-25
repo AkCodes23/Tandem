@@ -101,10 +101,10 @@ struct Acts {
 TANDEM_DEVICE_INLINE void add_scaled(float* acc, const int* c, const float* row_scale, unsigned int d_pair) {
     const float d0 = tandem_half_to_float(d_pair & 0xFFFFu);
     const float d1 = tandem_half_to_float(d_pair >> 16u);
-    acc[0] += row_scale[0] * (d0 * static_cast<float>(c[0]));
-    acc[1] += row_scale[0] * (d1 * static_cast<float>(c[1]));
-    acc[2] += row_scale[1] * (d0 * static_cast<float>(c[2]));
-    acc[3] += row_scale[1] * (d1 * static_cast<float>(c[3]));
+    acc[0] = __fmaf_rn(row_scale[0], __fmul_rn(d0, static_cast<float>(c[0])), acc[0]);
+    acc[1] = __fmaf_rn(row_scale[0], __fmul_rn(d1, static_cast<float>(c[1])), acc[1]);
+    acc[2] = __fmaf_rn(row_scale[1], __fmul_rn(d0, static_cast<float>(c[2])), acc[2]);
+    acc[3] = __fmaf_rn(row_scale[1], __fmul_rn(d1, static_cast<float>(c[3])), acc[3]);
 }
 
 struct PackedQ4_K {
@@ -142,10 +142,10 @@ struct PackedQ4_K {
         for (int t = 0; t < TILES; ++t) {
             float c[4];
             mma_f16_k8(c, mins[0], mins[1], x.sums(t, chunk + l.quad, l));
-            acc[t][0] -= dmin[0] * c[0];
-            acc[t][1] -= dmin[0] * c[1];
-            acc[t][2] -= dmin[1] * c[2];
-            acc[t][3] -= dmin[1] * c[3];
+            acc[t][0] = __fmaf_rn(-dmin[0], c[0], acc[t][0]);
+            acc[t][1] = __fmaf_rn(-dmin[0], c[1], acc[t][1]);
+            acc[t][2] = __fmaf_rn(-dmin[1], c[2], acc[t][2]);
+            acc[t][3] = __fmaf_rn(-dmin[1], c[3], acc[t][3]);
         }
     }
 
@@ -166,8 +166,8 @@ struct PackedQ4_K {
             const uint4 h = head[r];
             const float d = tandem_half_to_float(h.x & 0xFFFFu);
             const unsigned int bits = (ch < 2) ? (h.y & 0x3F3F3F3Fu) : ((h.w & NIBBLES) | ((h.y >> 2u) & 0x30303030u));
-            scale_lo[r] = d * byte_to_float(bits, (ch & 1) * 2);
-            scale_hi[r] = d * byte_to_float(bits, (ch & 1) * 2 + 1);
+            scale_lo[r] = __fmul_rn(d, byte_to_float(bits, (ch & 1) * 2));
+            scale_hi[r] = __fmul_rn(d, byte_to_float(bits, (ch & 1) * 2 + 1));
         }
         #pragma unroll
         for (int t = 0; t < TILES; ++t) {
@@ -451,7 +451,7 @@ TANDEM_DEVICE_INLINE void multiply_few(
     for (int p = 0; p < PARTS - 1; ++p) {
         #pragma unroll
         for (int i = 0; i < SUMS; ++i) {
-            acc[0][i >> 2][i & 3] += s_sums[p * SUMS + i][l.id];
+            acc[0][i >> 2][i & 3] = __fadd_rn(acc[0][i >> 2][i & 3], s_sums[p * SUMS + i][l.id]);
         }
     }
     store_sums<TILES>(y, y_stride, acc[0], blockIdx.x * GROUP_OUTS, row0, out_dim, n_rows, l);
@@ -481,7 +481,7 @@ TANDEM_DEVICE_INLINE void sum_groups(
         for (int i = 0; i < SUMS; ++i) {
             float& sum = acc[i / (TILES * 4)][(i >> 2) % TILES][i & 3];
             float& total = s_total[warp][i][l.id];
-            sum = (part == 0) ? sum : total + sum;
+            sum = (part == 0) ? sum : __fadd_rn(total, sum);
             total = sum;
         }
     }
@@ -520,16 +520,18 @@ TANDEM_DEVICE_INLINE void multiply_gated(
     const unsigned int row0 = blockIdx.x * TILES * 8u;
     const unsigned int gate = blockIdx.y * WARPS + (threadIdx.x >> 5u);
     const unsigned int gate_count = out_dim / (2u * GROUP_OUTS);
-    if (gate >= gate_count) {
-        return;
-    }
-    const unsigned int index[2] = {gate, gate + gate_count};
+    const bool active = gate < gate_count;
     float acc[2][TILES][4];
-    sum_groups<F, 2, TILES, WARPS>(w, x, index, row0, in_dim, n_rows, l, acc);
-    #pragma unroll
-    for (int i = 0; i < TILES * 4; ++i) {
-        float& value = acc[0][i >> 2][i & 3];
-        value = tandem_swiglu(value, acc[1][i >> 2][i & 3]);
+    if (active) {
+        const unsigned int index[2] = {gate, gate + gate_count};
+        sum_groups<F, 2, TILES, WARPS>(w, x, index, row0, in_dim, n_rows, l, acc);
+        #pragma unroll
+        for (int i = 0; i < TILES * 4; ++i) {
+            float& value = acc[0][i >> 2][i & 3];
+            value = tandem_swiglu(value, acc[1][i >> 2][i & 3]);
+        }
+    } else {
+        clear_sums<2, TILES>(acc);
     }
     tandem_store_act_blocks<TILES, WARPS>(
         reinterpret_cast<unsigned char*>(out), acc[0], gate, row0, out_dim / 2u, n_rows, l.group, l.quad);
@@ -623,8 +625,9 @@ struct LayoutQ4_K {
             (block < 4u) ? (h.z & 0x3F3F3F3Fu) : (((h.w >> 4u) & NIBBLES) | ((h.z >> 2u) & 0x30303030u));
         const unsigned int packed = p[(i >> 6u) * 512u + byte_slot(row, i & 31u)];
         const float q = static_cast<float>((packed >> ((block & 1u) * 4u)) & 15u);
-        return tandem_half_to_float(h.x & 0xFFFFu) * byte_to_float(scales, block & 3u) * q
-            - tandem_half_to_float(h.x >> 16u) * byte_to_float(mins, block & 3u);
+        return __fsub_rn(
+            __fmul_rn(__fmul_rn(tandem_half_to_float(h.x & 0xFFFFu), byte_to_float(scales, block & 3u)), q),
+            __fmul_rn(tandem_half_to_float(h.x >> 16u), byte_to_float(mins, block & 3u)));
     }
 };
 

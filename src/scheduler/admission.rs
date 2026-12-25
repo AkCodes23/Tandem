@@ -209,7 +209,11 @@ impl AdmissionController {
         let estimated_finish_ms = after_steps(max_tokens.saturating_add(load.steps_to_start));
         let (effective_deadline, projected_ms, goal) = match deadline_ms {
             Some(deadline) => (deadline, estimated_finish_ms, "finish"),
-            None => (self.config.default_deadline_ms, after_steps(1), "first token"),
+            None => (
+                self.config.default_deadline_ms,
+                after_steps(1),
+                "first token",
+            ),
         };
         if effective_deadline == 0 {
             return AdmissionDecision::RejectInvalid {
@@ -402,5 +406,21 @@ mod tests {
         assert!(ctrl.evaluate(QueueLoad::default(), 16, 48, 0, Some(5_000), &kv).is_admitted());
         let too_large = ctrl.evaluate(QueueLoad::default(), 16, 49, 0, Some(5_000), &kv);
         assert!(matches!(too_large, AdmissionDecision::RejectInvalid { .. }));
+    }
+
+    #[test]
+    fn explicit_deadline_counts_steps_to_start_while_none_checks_ttft() {
+        let kv = test_kv_mgr(8);
+        let ctrl = AdmissionController::new(AdmissionConfig {
+            default_deadline_ms: 500,
+            initial_prefill_ms_per_tok: 0.5,
+            initial_tpot_ms: 10.0,
+            ..AdmissionConfig::default()
+        })
+        .unwrap();
+        let busy = QueueLoad { waiting: 1, unread_tokens: 0, steps_to_start: 60 };
+        assert!(ctrl.evaluate(busy, 16, 4, 0, None, &kv).is_admitted());
+        let timed = ctrl.evaluate(busy, 16, 4, 0, Some(500), &kv);
+        assert!(matches!(timed, AdmissionDecision::RejectOverloaded { .. }), "{timed:?}");
     }
 }

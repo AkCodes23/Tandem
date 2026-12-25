@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tandem::error::{Result, TandemError};
 use tandem::kv_cache::{KV_BLOCK_SIZE, KvConfig, PagedKvManager};
-use tandem::model::dflash::DraftBlock;
+use tandem::model::dflash::{DraftAsk, DraftBlock};
 use tandem::model::forward::{BatchRow, RowOutput};
 use tandem::sampler::Sampler;
 use tandem::model::scratch::{MAX_BATCH_ROWS, MAX_BATCH_SEQS, MAX_LOGIT_ROWS};
@@ -29,6 +29,8 @@ use tandem::tokenizer::{PreTokenizerStyle, TokenType, Tokenizer, TokenizerKind};
 
 #[path = "serve_loop/fair_share.rs"]
 mod fair_share;
+#[path = "serve_loop/shared_drafts.rs"]
+mod shared_drafts;
 
 const VOCAB: usize = 64;
 const IM_START: u32 = 2;
@@ -120,10 +122,15 @@ struct FakeEngine {
     repeat_every: Option<usize>,
     drafter_is_right: Option<bool>,
     drafter_fails: bool,
+    fails_for: Option<u64>,
+    refuses: Option<u64>,
     right_guesses: Option<usize>,
     blocks_drafted: usize,
+    shares_drafts: bool,
+    draft_passes: Vec<usize>,
     drafted_by_seq: BTreeMap<u64, usize>,
     spent: f32,
+    prompt_passes: Vec<usize>,
 }
 
 impl FakeEngine {
@@ -141,10 +148,15 @@ impl FakeEngine {
             repeat_every: None,
             drafter_is_right: None,
             drafter_fails: false,
+            fails_for: None,
+            refuses: None,
             right_guesses: None,
             blocks_drafted: 0,
+            shares_drafts: false,
+            draft_passes: Vec::new(),
             drafted_by_seq: BTreeMap::new(),
             spent: 0.0,
+            prompt_passes: Vec::new(),
         }
     }
 
@@ -228,8 +240,13 @@ impl StepEngine for FakeEngine {
 
     fn draft_block(&mut self, seq: u64, token: u32, pos: usize) -> Result<Option<DraftBlock>> {
         self.blocks_drafted += 1;
-        self.spent += self.pass_costs().block();
-        if self.drafter_fails {
+        if !self.shares_drafts {
+            self.spent += self.pass_costs().block();
+        }
+        if self.refuses == Some(seq) {
+            return Ok(None);
+        }
+        if self.drafter_fails || self.fails_for == Some(seq) {
             return Err(TandemError::invalid_input("FakeEngine::draft_block", "the drafter failed"));
         }
         let mut seen = vec![token];
@@ -248,6 +265,16 @@ impl StepEngine for FakeEngine {
         Ok(Some(DraftBlock { tokens: seen.split_off(pos + 1), chances: vec![chance; 15] }))
     }
 
+    fn draft_blocks(&mut self, asks: &[DraftAsk]) -> Vec<Result<Option<DraftBlock>>> {
+        self.draft_passes.push(asks.len());
+        self.spent += self.pass_costs().blocks_in_passes(asks.len(), 4);
+        asks.iter().map(|ask| self.draft_block(ask.seq, ask.token, ask.pos)).collect()
+    }
+
+    fn most_users_in_a_draft_pass(&self) -> usize {
+        if self.shares_drafts { 4 } else { 1 }
+    }
+
     fn forward_rows(&mut self, rows: &[BatchRow]) -> Result<()> {
         std::thread::sleep(self.delay);
         if std::mem::take(&mut self.fail_next) {
@@ -256,6 +283,9 @@ impl StepEngine for FakeEngine {
         self.check_limits(rows)?;
         self.rows_run += rows.len();
         self.count_drafts(rows);
+        if rows.iter().any(|row| row.output == RowOutput::Nothing) {
+            self.prompt_passes.push(rows.len());
+        }
         for row in rows {
             let (block, offset) = self.cell(row.seq, row.pos)?;
             self.cells[block][offset] = row.token;
@@ -451,6 +481,38 @@ fn a_draft_model_changes_the_steps_but_not_the_text() {
         assert_eq!(plain, wrong, "{users} users");
         assert!(right_steps * 2 < plain_steps, "{users} users: {right_steps} steps against {plain_steps}");
         assert!(wrong_blocks > 0 && right_blocks > 0);
+    }
+}
+
+#[test]
+fn drafts_take_their_rows_from_the_prompt_that_shares_the_pass() {
+    let long: Vec<String> = (0..180).map(|i| format!("t{}", 10 + i * 7 % 37)).collect();
+    let serve = |draft: DraftConfig, is_shared: bool| {
+        let mut h = drafting_harness(256, 8, draft);
+        h.serve.engine_mut().repeat_every = Some(5);
+        h.serve.engine_mut().shares_drafts = is_shared;
+        h.serve.engine_mut().drafter_is_right = is_shared.then_some(false);
+        let writers = ["t10 t11 t12 t13 t14", "t20 t21 t22 t23 t24 t25", "t30 t31 t32 t33 t34"];
+        let mut clients: Vec<Client> = writers.iter().map(|prompt| submit(&h.tx, request(prompt, 300))).collect();
+        h.serve.drain_commands(&h.rx);
+        (0..6).for_each(|_| h.serve.step());
+        h.serve.engine_mut().prompt_passes.clear();
+        let drafted = h.serve.counters().drafted_rows;
+        clients.push(submit(&h.tx, request(&long.join(" "), 8)));
+        h.serve.drain_commands(&h.rx);
+        h.serve.step();
+        let drafted = h.serve.counters().drafted_rows - drafted;
+        let texts = drain(&mut h, clients, 2000);
+        assert_eq!(h.serve.engine().kv().active_blocks(), 0);
+        (texts, h.serve.engine().prompt_passes.clone(), drafted)
+    };
+    let (plain, plain_passes, _) = serve(DraftConfig::OFF, false);
+    assert_eq!(plain_passes[0], 256, "{plain_passes:?}");
+    for is_shared in [false, true] {
+        let (drafted, drafted_passes, drafted_rows) = serve(DraftConfig::ngram(15), is_shared);
+        assert!(drafted_rows > 0, "nobody drafted beside the prompt");
+        assert_eq!(drafted_passes[0], 256, "{drafted_rows} drafted rows made the pass larger");
+        assert_eq!(drafted, plain);
     }
 }
 
@@ -1258,4 +1320,48 @@ fn counted_tokens_are_the_prompt_tokens_of_the_same_request() {
     server.shutdown();
     tx.send(EngineCommand::Shutdown).expect("shutdown");
     worker.join().expect("engine thread");
+}
+
+#[test]
+fn forced_grammar_tokens_draft_without_a_model_drafter() {
+    let schema = SCHEMAS[3];
+    let (plain, _) = serve_json(DraftConfig::OFF, vec![constrained("t40 t41", schema, 64)]);
+    let (drafted, counters) = serve_json(DraftConfig::ngram(15), vec![constrained("t40 t41", schema, 64)]);
+    assert_eq!(drafted, plain);
+    assert!(counters.drafted_rows > 0 && counters.accepted_rows > 0, "{counters:?}");
+    if plain[0].1 != FINISH_LENGTH {
+        parse_json(&plain[0].0).expect("valid JSON");
+    }
+}
+
+#[test]
+fn deferred_final_prefill_block_is_not_published_before_sampling() {
+    let prompt = "t40 ".repeat(2 * KV_BLOCK_SIZE).trim_end().to_string();
+    let mut h = json_harness(DraftConfig::OFF);
+    let costly = submit(&h.tx, constrained("t50", &many_readings(700), 60));
+    let waiting = submit(&h.tx, constrained(&prompt, &slow_start(SCHEMAS[0]), 60));
+    h.serve.drain_commands(&h.rx);
+    h.serve.step();
+    let (plain, _) = serve_json(DraftConfig::OFF, vec![constrained(&prompt, &slow_start(SCHEMAS[0]), 60)]);
+    let texts = drain(&mut h, vec![costly, waiting], 2000);
+    assert_eq!(texts[1], plain[0]);
+    assert_eq!(h.serve.health().active_kv_blocks, 0);
+}
+
+#[test]
+fn shared_health_and_prompt_tokens_reflect_step_state_without_blocking() {
+    use tandem::server::http::SharedState;
+    let shared = SharedState::default();
+    let mut h = harness(64, 4);
+    h.serve = h.serve.with_shared(shared.clone());
+    assert_eq!(shared.health().status, "ok");
+    let client = submit(&h.tx, request("t10 t11 t12", 4));
+    h.serve.drain_commands(&h.rx);
+    let req_id = client.reply.try_recv().expect("reply").expect("admitted");
+    assert!(shared.prompt_tokens(req_id).is_some_and(|n| n >= 3));
+    h.serve.step();
+    assert!(shared.health().prefill_rows > 0);
+    drain(&mut h, vec![client], 32);
+    assert_eq!(shared.prompt_tokens(req_id), None);
+    assert_eq!(shared.health().active, 0);
 }

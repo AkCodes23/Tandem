@@ -1,14 +1,17 @@
 use std::env;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
+use tandem::json::json_escape;
 use tandem::model::{KvDType, StopReason};
 use tandem::model::scratch::{MAX_BATCH_SEQS, MAX_LOGIT_ROWS};
 use tandem::model::dflash::{DraftFile, DraftModel};
 use tandem::prefix_store::{Opened, PromptKeeper, StoreOptions, fingerprint_around, store_key};
 use tandem::scheduler::{AdmissionConfig, BatcherConfig, ContinuousBatcher, DEFAULT_DEADLINE_MS};
+use tandem::server::http::SharedState;
 use tandem::server::{
     ApiKey, ChannelBackend, EngineCommand, HttpServer, LoopConfig, ServeLoop, ServerConfig, served_addresses,
 };
@@ -1126,7 +1129,13 @@ fn run_serve(
         max_deadline_ms: defaults.max_deadline_ms.max(deadline_ms),
         ..defaults
     };
-    served_addresses(&server_config)?;
+    let addresses = served_addresses(&server_config)?;
+    let listener = TcpListener::bind(&addresses[..]).map_err(|err| {
+        tandem::TandemError::invalid_input(
+            "run_serve",
+            format!("failed to bind '{}': {err}", server_config.bind_addr),
+        )
+    })?;
     let model_id = std::path::Path::new(&model_path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1134,6 +1143,9 @@ fn run_serve(
         .to_string();
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<tandem::Result<ServeReady>>(1);
+    let shared = SharedState::default();
+    let shared_for_engine = shared.clone();
+    let _ctrl_guard = ConsoleCtrlGuard::install(cmd_tx.clone());
 
     let model_id_thread = model_id.clone();
     let model_path_thread = model_path.clone();
@@ -1155,6 +1167,7 @@ fn run_serve(
                 draft_model.as_deref(),
                 draft_tokens,
                 prompt_store,
+                shared_for_engine,
             );
             let mut serve_loop = match built {
                 Ok((serve_loop, ready)) => {
@@ -1185,9 +1198,9 @@ fn run_serve(
             tandem::TandemError::invalid_input("run_serve", "engine thread exited during startup")
         })??;
 
-    let backend = Arc::new(ChannelBackend::new(cmd_tx));
+    let backend = Arc::new(ChannelBackend::new(cmd_tx).with_shared(shared));
     let server_config = ServerConfig { max_connections: connection_limit(ready.max_batch), ..server_config };
-    let mut server = HttpServer::start(server_config, backend)?;
+    let mut server = HttpServer::start_with_listener(server_config, listener, backend)?;
 
     eprintln!(
         "[tandem] serving model={model_id} ({}gpu+{}cpu kv={} kv_blocks={} ctx={} max_batch={} deadline_ms={deadline_ms}) at http://{}",
@@ -1220,6 +1233,7 @@ struct ServeReady {
 fn load_with_store(
     ordinal: DeviceOrdinal,
     model_path: &str,
+    draft_model: Option<&str>,
     options: Option<&StoreOptions>,
     load: impl FnOnce(&CudaContext) -> tandem::Result<InferenceEngine>,
 ) -> tandem::Result<(InferenceEngine, Option<PromptKeeper<EngineCommand>>)> {
@@ -1227,12 +1241,13 @@ fn load_with_store(
     let Some(options) = options else {
         return Ok((load(&ctx)?, None));
     };
-    let (engine, model) = fingerprint_around(std::path::Path::new(model_path), || load(&ctx))?;
-    let opened = match model {
-        Some(model) => store_key(model, &engine)
+    let drafter = draft_model.map(std::path::Path::new);
+    let (engine, files) = fingerprint_around(std::path::Path::new(model_path), drafter, || load(&ctx))?;
+    let opened = match files {
+        Some(files) => store_key(files, &engine)
             .and_then(|key| PromptKeeper::open(&ctx, options, key))
             .unwrap_or_else(|err| Opened::Off(err.to_string())),
-        None => Opened::Off("the model file could not be read, or it changed while it was loading".to_string()),
+        None => Opened::Off("a model file could not be read, or it changed while it was loading".to_string()),
     };
     match opened {
         Opened::Ready(keeper) => Ok((engine, Some(keeper))),
@@ -1285,8 +1300,9 @@ fn build_serve_loop(
     draft_model: Option<&str>,
     draft_tokens: usize,
     prompt_store: Option<StoreOptions>,
+    shared: SharedState,
 ) -> tandem::Result<(ServeLoop<InferenceEngine, PromptKeeper<EngineCommand>>, ServeReady)> {
-    let (engine, keeper) = load_with_store(ordinal, model_path, prompt_store.as_ref(), |ctx| {
+    let (engine, keeper) = load_with_store(ordinal, model_path, draft_model, prompt_store.as_ref(), |ctx| {
         build_engine(ctx, model_path, Some(ctx_cap), kv_dtype, l2_window_mib, gpu_layers, vram, draft_model)
     })?;
     // One row per sequence must fit in a forward pass, and each wants its own logits.
@@ -1318,7 +1334,88 @@ fn build_serve_loop(
         draft: if draft_tokens == 0 { DraftConfig::OFF } else { DraftConfig::STANDARD },
         ..LoopConfig::default()
     };
-    Ok((ServeLoop::new(engine, batcher, config).with_keeper(keeper), ready))
+    Ok((ServeLoop::new(engine, batcher, config).with_keeper(keeper).with_shared(shared), ready))
+}
+
+#[cfg(windows)]
+struct ConsoleCtrlGuard;
+
+#[cfg(windows)]
+mod console_ctrl {
+    use std::sync::Mutex;
+    use std::sync::mpsc::Sender;
+
+    use tandem::server::EngineCommand;
+
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+    static SHUTDOWN_TX: Mutex<Option<Sender<EngineCommand>>> = Mutex::new(None);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        if matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT) {
+            if let Ok(guard) = SHUTDOWN_TX.try_lock()
+                && let Some(tx) = guard.as_ref()
+            {
+                let _ = tx.send(EngineCommand::Shutdown);
+            }
+            return 1;
+        }
+        0
+    }
+
+    pub fn install(tx: Sender<EngineCommand>) {
+        if let Ok(mut guard) = SHUTDOWN_TX.lock() {
+            *guard = Some(tx);
+        }
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    }
+
+    pub fn uninstall() {
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(on_ctrl), 0);
+        }
+        if let Ok(mut guard) = SHUTDOWN_TX.lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ConsoleCtrlGuard {
+    fn install(tx: mpsc::Sender<EngineCommand>) -> Self {
+        console_ctrl::install(tx);
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleCtrlGuard {
+    fn drop(&mut self) {
+        console_ctrl::uninstall();
+    }
+}
+
+#[cfg(not(windows))]
+struct ConsoleCtrlGuard;
+
+#[cfg(not(windows))]
+impl ConsoleCtrlGuard {
+    fn install(_tx: mpsc::Sender<EngineCommand>) -> Self {
+        Self
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1493,24 +1590,6 @@ fn format_smoke_json(report: &SmokeReport) -> String {
         report.vram_free_before_bytes,
         report.vram_free_after_bytes,
     )
-}
-
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

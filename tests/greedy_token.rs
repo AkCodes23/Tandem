@@ -99,6 +99,48 @@ fn matches_a_host_scan_for_every_vocabulary_size() {
     }
 }
 
+#[test]
+fn split_greedy_handles_large_vocab_ties_and_nan_across_batch_sizes() {
+    let ctx = context();
+    let cols = 151_936usize;
+    for row_count in [1usize, 4, 16] {
+        let mut rows: Vec<Vec<f32>> = Vec::with_capacity(row_count);
+        let mut expected: Vec<u32> = Vec::with_capacity(row_count);
+        for r in 0..row_count {
+            let mut v = vec![-2.0f32; cols];
+            match r % 4 {
+                0 => {
+                    // Tie across stage-1 partition boundaries; lowest index wins.
+                    v[100_000] = 7.5;
+                    v[17] = 7.5;
+                    v[cols - 1] = 7.5;
+                    expected.push(17);
+                }
+                1 => {
+                    // Single NaN in late partition must propagate as NAN_TOKEN.
+                    v[10] = 99.0;
+                    v[cols - 123] = f32::NAN;
+                    expected.push(NAN_TOKEN);
+                }
+                2 => {
+                    // Maximum at the very last vocab element.
+                    v[cols - 1] = 4.25;
+                    expected.push((cols - 1) as u32);
+                }
+                _ => {
+                    // Negative zero vs positive zero tie; lowest index wins.
+                    v.fill(-1.0);
+                    v[50_000] = 0.0;
+                    v[12_345] = -0.0;
+                    expected.push(12_345);
+                }
+            }
+            rows.push(v);
+        }
+        assert_eq!(greedy(&ctx, &rows), expected, "rows={row_count}");
+    }
+}
+
 fn model_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
 }

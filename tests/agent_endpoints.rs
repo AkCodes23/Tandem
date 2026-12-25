@@ -93,6 +93,10 @@ impl EngineBackend for Scripted {
     fn count_tokens(&self, request: CompletionRequest) -> Result<usize, RejectInfo> {
         Ok(request.messages.len() * 100 + request.chat.tools.len())
     }
+
+    fn prompt_tokens(&self, _req_id: u64) -> Option<usize> {
+        Some(152)
+    }
 }
 
 struct Server {
@@ -303,14 +307,19 @@ fn messages_specific_fields_are_translated() {
 
 #[test]
 fn a_responses_stream_follows_the_recorded_order() {
-    let added = ["function_call_arguments.delta"];
+    let added = ["function_call_arguments.delta", "function_call_arguments.done"];
     let answer = server(SHELL, "stop").post("/v1/responses", &streamed(CODEX));
     assert!(answer.contains("Content-Type: text/event-stream"), "{answer}");
     assert_eq!(order(&answer, &added), order(RESPONSES_STREAM, &added));
     let events = events(&answer);
+    for (seq, (_, data)) in events.iter().enumerate() {
+        assert_eq!(field(data, "sequence_number").as_f64(), Some(seq as f64));
+    }
+    assert!(events.iter().any(|(name, _)| name == "response.function_call_arguments.done"));
     let done = &events.last().unwrap().1;
     let call = field(done, "response.output.1");
     assert_eq!(text(call, "type"), "function_call");
+    assert_eq!(text(call, "status"), "completed");
     assert_eq!(text(call, "name"), "exec_command");
     assert_eq!(text(call, "arguments"), r#"{"cmd": "ls -1"}"#);
     assert!(text(call, "call_id").starts_with("call_") && !text(done, "response.id").is_empty());
@@ -332,6 +341,7 @@ fn a_messages_stream_follows_the_recorded_order() {
     assert_eq!(text(tail, "delta.stop_reason"), "tool_use");
     assert_eq!(field(tail, "usage.output_tokens").as_f64(), Some(30.0));
     assert_eq!(text(&events[0].1, "message.model"), "qwen3-8b");
+    assert_eq!(field(&events[0].1, "message.usage.input_tokens").as_f64(), Some(152.0));
     let id = events.iter().map(|(_, data)| text(data, "content_block.id")).find(|id| !id.is_empty());
     assert!(id.unwrap().starts_with("toolu_"));
 }
@@ -347,6 +357,8 @@ fn text_answers_stream_in_both_forms() {
         "response.output_item.done reasoning",
         "response.output_item.added message",
         "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
         "response.output_item.done message",
         "response.completed",
     ]);
@@ -644,4 +656,41 @@ fn a_call_cut_by_a_stop_text_is_not_offered_anywhere() {
     let answer = server.post("/v1/messages", &messages.replace("-1", "END").replace("STREAM", "true"));
     let input: String = events(&answer).iter().map(|(_, data)| text(data, "delta.partial_json")).collect();
     assert_eq!(input, r#"{"command": "ls -1"}"#);
+}
+
+#[test]
+fn messages_with_thinking_enabled_and_no_max_tokens_gets_thinking_budget() {
+    let server = server(TEXT, "stop");
+    let sent = r#"{"model":"m","thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"hi"}]}"#;
+    let answer = server.post("/v1/messages", sent);
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+    let asked = server.asked();
+    assert_eq!(asked.chat.thinking, Some(true));
+    assert_eq!(asked.max_tokens, tandem::server::THINKING_TOKENS);
+}
+
+#[test]
+fn messages_wire_errors_use_anthropic_envelope() {
+    let key = ApiKey::new("test-key").expect("key");
+    let server = server_with(Script::Answer(TEXT, "stop"), ServerConfig { api_key: Some(key), ..ServerConfig::default() });
+    let unauth = server.post("/v1/messages", PI);
+    assert!(unauth.starts_with("HTTP/1.1 401 "), "{unauth}");
+    let parsed = body(&unauth);
+    assert_eq!(text(&parsed, "type"), "error");
+    assert_eq!(text(&parsed, "error.type"), "authentication_error");
+
+    let forbidden = server.post_with("/v1/messages", "x-api-key: test-key\r\nOrigin: https://evil.example\r\n", PI);
+    assert!(forbidden.starts_with("HTTP/1.1 403 "), "{forbidden}");
+    let parsed = body(&forbidden);
+    assert_eq!(text(&parsed, "type"), "error");
+    assert_eq!(text(&parsed, "error.type"), "permission_error");
+}
+
+#[test]
+fn messages_rejects_invalid_thinking_budget_tokens() {
+    let server = server(TEXT, "stop");
+    let sent = r#"{"model":"m","thinking":{"type":"enabled","budget_tokens":0},"messages":[{"role":"user","content":"hi"}]}"#;
+    let answer = server.post("/v1/messages", sent);
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    assert!(answer.contains("budget_tokens"), "{answer}");
 }

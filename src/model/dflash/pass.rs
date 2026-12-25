@@ -1,9 +1,9 @@
 use crate::cuda::{CudaStream, DevicePtr};
 use crate::error::Result;
-use crate::model::dflash::{DraftLayer, DraftModel, DraftPart, REQUEST_WORDS, WORD_BYTES};
+use crate::model::dflash::{DraftLayer, DraftModel, DraftPart, RESULTS_WORD, WORD_BYTES};
 use crate::model::gpu_pass::{GpuKernels, RowInputs};
 use crate::model::{KvDType, LoadedModel};
-use crate::ops::dflash::{BlockConv, CaptureSlot, SELECTOR_TOP_K, SelectorWalk};
+use crate::ops::dflash::{BlockConv, CaptureSlot, SelectorWalk, choices_per_user};
 use crate::ops::{HeadKvOut, HeadProjection, HeadShape, KvTables, PackedWeight, Rope, RowBuffer};
 use crate::tensor::TensorView;
 
@@ -48,28 +48,24 @@ impl DraftPass<'_> {
         Ok(())
     }
 
-    pub fn draft_block(&self) -> Result<()> {
+    pub fn draft_blocks(&self, users: u32) -> Result<()> {
         let buffers = &self.draft.buffers;
         let sc = &self.target.scratch;
-        self.draft.ops.begin(self.stream, self.draft.host_ptr(0), &buffers.rows)?;
-        let rows = buffers.rows.count;
+        self.draft.ops.begin(self.stream, self.draft.host_ptr(0), &buffers.rows, users)?;
+        let rows = users * buffers.rows.block;
         let tokens = buffers.rows.token_ids;
         self.target.weights.token_embd.launch_lookup(self.kernels, self.stream, tokens, sc.x_f32, rows)?;
         for (index, layer) in self.draft.weights.layers.iter().enumerate() {
-            self.attend(index, layer)?;
-            self.feed_forward(layer)?;
+            self.attend(index, layer, users)?;
+            self.feed_forward(layer, rows)?;
         }
-        self.select()
+        self.select(users)
     }
 
-    fn rows(&self) -> u32 {
-        self.draft.buffers.rows.count
-    }
-
-    fn block_tables(&self) -> KvTables {
+    fn block_tables(&self, rows: u32) -> KvTables {
         let inputs = &self.target.scratch.inputs;
         let row_table = self.draft.buffers.rows.row_table;
-        KvTables::batched(inputs.tables(), row_table, inputs.table_stride as u32, self.rows()).with_one_sequence(true)
+        KvTables::batched(inputs.tables(), row_table, inputs.table_stride as u32, rows)
     }
 
     fn multiply_parts(&self, parts: &[DraftPart], y: DevicePtr, stride: u32, rows: u32) -> Result<()> {
@@ -80,55 +76,56 @@ impl DraftPass<'_> {
         })
     }
 
-    fn conv(&self, half: &HalfLayer<'_>, hidden: DevicePtr) -> Result<BlockConv> {
+    fn conv(&self, half: &HalfLayer<'_>, hidden: DevicePtr, rows: u32) -> Result<BlockConv> {
         let config = &self.draft.config;
         Ok(BlockConv {
             hidden,
             dynamic: self.draft.buffers.dynamic,
             base: half.conv_base.device_ptr()?,
-            rows: self.rows(),
+            rows,
             cols: config.hidden_dim as u32,
             taps: config.conv_taps as u32,
             group: config.conv_group as u32,
+            block: config.block_size as u32,
         })
     }
 
-    fn enter(&self, half: &HalfLayer<'_>) -> Result<()> {
+    fn enter(&self, half: &HalfLayer<'_>, rows: u32) -> Result<()> {
         let config = &self.draft.config;
         let sc = &self.target.scratch;
-        let (rows, hidden) = (self.rows(), config.hidden_dim as u32);
+        let hidden = config.hidden_dim as u32;
         let packed = &self.kernels.packed;
         let norm = half.norm.device_ptr()?;
         self.kernels.ops.rmsnorm_f32(self.stream, sc.x_f32, norm, sc.norm_f32, rows, hidden, config.rms_eps)?;
         packed.quantize(self.stream, sc.norm_f32, sc.acts, rows, hidden)?;
         let dynamic = RowBuffer::packed(self.draft.buffers.dynamic, config.conv_dim() as u32);
         packed.multiply(self.stream, half.conv_proj, sc.acts, dynamic, rows)?;
-        self.draft.ops.conv_acts(self.stream, &self.conv(half, sc.norm_f32)?, sc.acts)
+        self.draft.ops.conv_acts(self.stream, &self.conv(half, sc.norm_f32, rows)?, sc.acts)
     }
 
-    fn leave(&self, half: &HalfLayer<'_>, weight: &PackedWeight) -> Result<()> {
+    fn leave(&self, half: &HalfLayer<'_>, weight: &PackedWeight, rows: u32) -> Result<()> {
         let sc = &self.target.scratch;
         let projected = RowBuffer::packed(sc.proj_f32, self.draft.config.hidden_dim as u32);
-        self.kernels.packed.multiply(self.stream, weight, sc.acts, projected, self.rows())?;
-        self.draft.ops.conv_add(self.stream, &self.conv(half, sc.proj_f32)?, sc.x_f32)
+        self.kernels.packed.multiply(self.stream, weight, sc.acts, projected, rows)?;
+        self.draft.ops.conv_add(self.stream, &self.conv(half, sc.proj_f32, rows)?, sc.x_f32)
     }
 
-    fn attend(&self, index: usize, layer: &DraftLayer) -> Result<()> {
+    fn attend(&self, index: usize, layer: &DraftLayer, users: u32) -> Result<()> {
         let config = &self.draft.config;
         let sc = &self.target.scratch;
-        let rows = self.rows();
+        let block = &self.draft.buffers.rows;
+        let rows = users * block.block;
         let half = HalfLayer {
             norm: &layer.attn_norm,
             conv_proj: &layer.attn_conv_proj,
             conv_base: &layer.attn_conv_base,
         };
-        self.enter(&half)?;
+        self.enter(&half, rows)?;
         let stride = (config.q_dim() + 2 * config.kv_dim()) as u32;
         let queries = RowBuffer { ptr: sc.heads_f32, stride };
         self.kernels.packed.multiply(self.stream, &layer.attn_q, sc.acts, queries, rows)?;
         self.multiply_parts(&layer.attn_kv, sc.heads_f32.byte_add(config.q_dim() * WORD_BYTES), stride, rows)?;
-        let block = &self.draft.buffers.rows;
-        self.project_heads(index, layer, config.num_heads as u32, block.positions, self.block_tables())?;
+        self.project_heads(index, layer, config.num_heads as u32, block.positions, self.block_tables(rows))?;
         let (k_pool, v_pool) = self.draft.pools[index];
         self.kernels.attn.paged_gqa_tiles(
             self.stream,
@@ -136,9 +133,9 @@ impl DraftPass<'_> {
             sc.q_f16,
             k_pool,
             v_pool,
-            self.block_tables(),
-            block.tile,
-            1,
+            self.block_tables(rows),
+            block.tiles,
+            users,
             block.seq_lens,
             sc.attn_f16,
             config.num_heads as i32,
@@ -147,7 +144,7 @@ impl DraftPass<'_> {
             1.0 / (config.head_dim as f32).sqrt(),
         )?;
         self.kernels.packed.quantize_f16(self.stream, sc.attn_f16, sc.acts, rows, config.q_dim() as u32)?;
-        self.leave(&half, &layer.attn_output)
+        self.leave(&half, &layer.attn_output, rows)
     }
 
     fn project_heads(
@@ -183,7 +180,7 @@ impl DraftPass<'_> {
         )
     }
 
-    fn feed_forward(&self, layer: &DraftLayer) -> Result<()> {
+    fn feed_forward(&self, layer: &DraftLayer, rows: u32) -> Result<()> {
         let sc = &self.target.scratch;
         let ffn = self.draft.config.ffn_dim as u32;
         let half = HalfLayer {
@@ -191,44 +188,53 @@ impl DraftPass<'_> {
             conv_proj: &layer.ffn_conv_proj,
             conv_base: &layer.ffn_conv_base,
         };
-        self.enter(&half)?;
-        self.multiply_parts(&layer.ffn_gate_up, sc.gate_up_f32, 2 * ffn, self.rows())?;
-        self.kernels.fused.fused_swiglu_acts(self.stream, sc.gate_up_f32, sc.acts, self.rows(), ffn)?;
-        self.leave(&half, &layer.ffn_down)
+        self.enter(&half, rows)?;
+        self.multiply_parts(&layer.ffn_gate_up, sc.gate_up_f32, 2 * ffn, rows)?;
+        self.kernels.fused.fused_swiglu_acts(self.stream, sc.gate_up_f32, sc.acts, rows, ffn)?;
+        self.leave(&half, &layer.ffn_down, rows)
     }
 
-    fn select(&self) -> Result<()> {
+    fn select(&self, users: u32) -> Result<()> {
         let DraftModel { config, ops, weights, buffers, lm_head, .. } = self.draft;
         let packed = &self.kernels.packed;
         let sc = &self.target.scratch;
-        let rows = self.rows();
-        let (hidden, vocab) = (config.hidden_dim as u32, config.vocab_size as u32);
-        let (steps, rank) = (config.draft_steps() as u32, config.selector_rank as u32);
+        let block = buffers.rows.block;
+        let (hidden, vocab, rank) = (config.hidden_dim as u32, config.vocab_size as u32, config.selector_rank as u32);
         let norm = weights.output_norm.device_ptr()?;
-        self.kernels.fused.fused_rmsnorm_acts(self.stream, sc.x_f32, norm, sc.acts, rows, hidden, config.rms_eps)?;
-        packed.multiply(self.stream, lm_head, sc.acts, RowBuffer::packed(sc.logits_f32, vocab), rows)?;
-        let gate = RowBuffer::packed(buffers.gate, rank);
-        packed.multiply(self.stream, &weights.selector_hidden, sc.acts, gate, rows)?;
+        let logits = sc.draft_logits_f32;
+        if users == 1 {
+            // Skip unused anchor row 0 for single-user drafting; write into row 1..block so
+            // dflash_candidates / dflash_walk indexing (user * block + 1 + step) stays aligned.
+            let steps = block - 1;
+            let x_steps = sc.x_f32.byte_add((hidden as usize) * WORD_BYTES);
+            let logits_steps = logits.byte_add((vocab as usize) * WORD_BYTES);
+            let gate_steps = buffers.gate.byte_add((rank as usize) * WORD_BYTES);
+            self.kernels.fused.fused_rmsnorm_acts(self.stream, x_steps, norm, sc.acts, steps, hidden, config.rms_eps)?;
+            packed.multiply(self.stream, lm_head, sc.acts, RowBuffer::packed(logits_steps, vocab), steps)?;
+            packed.multiply(self.stream, &weights.selector_hidden, sc.acts, RowBuffer::packed(gate_steps, rank), steps)?;
+        } else {
+            let rows = users * block;
+            self.kernels.fused.fused_rmsnorm_acts(self.stream, sc.x_f32, norm, sc.acts, rows, hidden, config.rms_eps)?;
+            packed.multiply(self.stream, lm_head, sc.acts, RowBuffer::packed(logits, vocab), rows)?;
+            let gate = RowBuffer::packed(buffers.gate, rank);
+            packed.multiply(self.stream, &weights.selector_hidden, sc.acts, gate, rows)?;
+        }
 
-        let first_logits = sc.logits_f32.byte_add(config.vocab_size * WORD_BYTES);
-        ops.candidates(self.stream, first_logits, buffers.candidates, buffers.values, steps, vocab)?;
-        let choices = steps * SELECTOR_TOP_K as u32;
-        let anchor = buffers.rows.anchor;
-        packed.embed(self.stream, &weights.selector_previous, anchor, buffers.previous, 1 + choices)?;
-        packed.embed(self.stream, &weights.selector_next, buffers.candidates, buffers.next, choices)?;
-        ops.walk(
-            self.stream,
-            &SelectorWalk {
-                tokens: buffers.candidates,
-                values: buffers.values,
-                previous: buffers.previous,
-                next: buffers.next,
-                gate: buffers.gate.byte_add(config.selector_rank * WORD_BYTES),
-                out_tokens: self.draft.host_ptr(REQUEST_WORDS),
-                out_chances: self.draft.host_ptr(REQUEST_WORDS + config.draft_steps()),
-                steps,
-                rank,
-            },
-        )
+        let choices = buffers.rows.choices;
+        let count = users * choices_per_user(config.block_size) as u32;
+        ops.candidates(self.stream, logits, choices, buffers.values, [block, users], vocab)?;
+        packed.embed(self.stream, &weights.selector_previous, choices, buffers.previous, count)?;
+        packed.embed(self.stream, &weights.selector_next, choices, buffers.next, count)?;
+        let walk = SelectorWalk {
+            choices,
+            values: buffers.values,
+            previous: buffers.previous,
+            next: buffers.next,
+            gate: buffers.gate,
+            out: self.draft.host_ptr(RESULTS_WORD),
+            block,
+            rank,
+        };
+        ops.walk(self.stream, &walk, users)
     }
 }

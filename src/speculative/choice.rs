@@ -49,6 +49,13 @@ struct Round {
     promised: f32,
 }
 
+#[derive(Debug)]
+struct UnusedCopy {
+    start: usize,
+    tokens: Vec<u32>,
+    class: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RoundLimits {
     pub budget: usize,
@@ -58,7 +65,7 @@ pub struct RoundLimits {
 
 #[derive(Debug)]
 pub struct Speculator {
-    context: NgramSpeculator,
+    pub(super) context: NgramSpeculator,
     longest_copy: usize,
     has_model: bool,
     promised: Average,
@@ -68,9 +75,39 @@ pub struct Speculator {
     waited: usize,
     wait: usize,
     round: Option<Round>,
+    unused_copy: Option<UnusedCopy>,
     drafted: u64,
     accepted: u64,
     rounds: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct Curve {
+    source: Source,
+    tokens: Vec<u32>,
+    promised: Vec<f32>,
+    trust: f32,
+}
+
+impl Curve {
+    fn new(source: Source, tokens: Vec<u32>, chances: &[f32], trust: f32) -> Self {
+        let mut reach = 1.0f32;
+        let mut total = 0.0f32;
+        let sums = chances.iter().take(tokens.len()).map(|chance| {
+            reach *= chance;
+            total += reach;
+            total
+        });
+        Self { source, promised: std::iter::once(0.0).chain(sums).collect(), tokens, trust }
+    }
+
+    pub(super) fn kept(&self, size: usize) -> Option<f32> {
+        self.promised.get(size).map(|promised| promised * self.trust)
+    }
+
+    pub(super) fn is_surer_than(&self, copy: &Curve, copied: usize) -> bool {
+        copied == 0 || self.kept(copied) > copy.kept(copied)
+    }
 }
 
 struct Offer {
@@ -92,6 +129,7 @@ impl Speculator {
             waited: 0,
             wait: FIRST_WAIT,
             round: None,
+            unused_copy: None,
             drafted: 0,
             accepted: 0,
             rounds: 0,
@@ -120,6 +158,7 @@ impl Speculator {
         if !self.has_model {
             return Ok(self.context.propose(history, limits.budget, limits.other_rows));
         }
+        self.score_unused_copy(history);
         let limits = RoundLimits { budget: limits.budget.min(self.longest_draft(limits.other_rows)), ..limits };
         let position = history.len();
         let plain_size = PassSize {
@@ -145,6 +184,7 @@ impl Speculator {
             return Ok(offer.draft);
         }
         let source = if best.draft.is_empty() { Source::Nothing } else { Source::Context };
+        self.unused_copy.take_if(|_| source == Source::Context);
         self.round = Some(Round { source, others, cost: pass(best.draft.len()), promised: best.promised });
         Ok(best.draft)
     }
@@ -169,10 +209,10 @@ impl Speculator {
             Source::Nothing => {}
             Source::Context => self.context.record(drafted, accepted),
             Source::Model => {
-                let of_the_drafter = |tokens: f32| tokens.min(DEFAULT_MAX_DRAFT_TOKENS as f32);
-                self.promised = self.promised.with(of_the_drafter(promised), 1.0, MEMORY);
-                self.sent = self.sent.with(of_the_drafter(drafted as f32), 1.0, MEMORY);
                 if drafted > 0 {
+                    let of_the_drafter = |tokens: f32| tokens.min(DEFAULT_MAX_DRAFT_TOKENS as f32);
+                    self.promised = self.promised.with(of_the_drafter(promised), 1.0, MEMORY);
+                    self.sent = self.sent.with(of_the_drafter(drafted as f32), 1.0, MEMORY);
                     self.trust = self.trust.with(accepted as f32, promised, TRUST_MEMORY);
                 }
             }
@@ -188,20 +228,77 @@ impl Speculator {
         pass: impl Fn(usize) -> f32,
         gain: impl Fn(f32, f32) -> f32,
     ) -> bool {
-        let usual_tokens = if self.sent.weight > 0.0 { self.sent.value() } else { FIRST_SENT };
-        let usual_cost = block_cost + pass(usual_tokens.round() as usize);
-        let usual_kept = 1.0 + self.trusted_share() * self.promised.value();
-        if gain(usual_kept, usual_cost) > best.gain {
-            (self.waited, self.wait) = (0, FIRST_WAIT);
+        let usual_cost = block_cost + pass(self.usual_tokens().round() as usize);
+        if gain(1.0 + self.usual_kept(), usual_cost) > best.gain {
+            self.stop_waiting();
             return true;
         }
         self.waited += 1;
         if self.waited < self.wait || !best.draft.is_empty() {
             return false;
         }
+        self.wait_longer();
+        true
+    }
+
+    pub(super) fn wait_longer(&mut self) {
         self.waited = 0;
         self.wait = (self.wait * 2).min(LONGEST_WAIT);
-        true
+    }
+
+    pub(super) fn stop_waiting(&mut self) {
+        (self.waited, self.wait) = (0, FIRST_WAIT);
+    }
+
+    pub(super) fn waits_too_long(&mut self) -> bool {
+        self.waited += 1;
+        self.waited >= self.wait
+    }
+
+    pub(super) fn known_pace(&self) -> Option<f32> {
+        self.pace.map(Average::value)
+    }
+
+    pub(super) fn usual_tokens(&self) -> f32 {
+        if self.sent.weight > 0.0 { self.sent.value() } else { FIRST_SENT }
+    }
+
+    pub(super) fn usual_kept(&self) -> f32 {
+        self.trusted_share() * self.promised.value()
+    }
+
+    pub(super) fn copied(&mut self, history: &[u32], budget: usize) -> Curve {
+        self.score_unused_copy(history);
+        let (tokens, chance) = self.copy_ahead(history, budget.min(self.context.max_draft));
+        let chances = vec![chance; tokens.len()];
+        Curve::new(Source::Context, tokens, &chances, 1.0)
+    }
+
+    pub(super) fn modelled(&self, block: DraftBlock, budget: usize) -> Curve {
+        let DraftBlock { mut tokens, chances } = block;
+        tokens.truncate(budget.min(self.context.max_draft));
+        Curve::new(Source::Model, tokens, &chances, self.trusted_share())
+    }
+
+    pub fn note_truncated(&mut self, _kept: usize) {
+        if let Some(round) = self.round.as_mut() {
+            round.source = Source::Nothing;
+            round.promised = 0.0;
+        }
+    }
+
+    pub(super) fn has_proven_copy_beating_model(&self, curve: &Curve, size: usize) -> bool {
+        size > 0 && self.sent.weight > 0.0 && curve.kept(size).is_some_and(|kept| kept > self.usual_kept())
+    }
+
+    pub(super) fn begin_shared_round(&mut self, curve: Curve, size: usize, others: f32, cost: f32) -> Vec<u32> {
+        let promised = curve.promised[size];
+        let source = if size == 0 { Source::Nothing } else { curve.source };
+        self.unused_copy.take_if(|_| source == Source::Context);
+        self.round = Some(Round { source, others, cost, promised });
+        let mut draft = curve.tokens;
+        draft.truncate(size);
+        draft
     }
 
     fn context_offer(
@@ -211,9 +308,28 @@ impl Speculator {
         cost: impl Fn(usize) -> f32,
         gain: impl Fn(f32, f32) -> f32,
     ) -> Offer {
-        let (tokens, chance) = self.context.offer(history, budget);
+        let (tokens, chance) = self.copy_ahead(history, budget);
         let kept = |size: usize| (1..=size).map(|i| chance.powi(i as i32)).sum::<f32>();
         best_size(tokens, kept, cost, gain)
+    }
+
+    fn copy_ahead(&mut self, history: &[u32], budget: usize) -> (Vec<u32>, f32) {
+        let (tokens, chance) = self.context.offer(history, budget);
+        self.unused_copy =
+            Some(UnusedCopy { start: history.len(), tokens: tokens.clone(), class: self.context.drafted_class });
+        (tokens, chance)
+    }
+
+    fn score_unused_copy(&mut self, history: &[u32]) {
+        let Some(UnusedCopy { start, tokens, class }) = self.unused_copy.take() else {
+            return;
+        };
+        let written = history.get(start..).unwrap_or_default();
+        let compared = tokens.len().min(written.len());
+        if compared > 0 {
+            let right = tokens.iter().zip(written).take_while(|(copied, real)| copied == real).count();
+            self.context.score(class, compared, right);
+        }
     }
 
     fn trusted_share(&self) -> f32 {
@@ -224,19 +340,19 @@ impl Speculator {
         if other_rows == 0 { self.longest_copy } else { self.context.max_draft }
     }
 
-    fn extended(&self, block: DraftBlock, history: &[u32], budget: usize) -> DraftBlock {
+    fn extended(&self, mut block: DraftBlock, history: &[u32], budget: usize) -> DraftBlock {
         let room = budget.saturating_sub(block.tokens.len());
         if room == 0 {
             return block;
         }
-        let text = [history, &block.tokens].concat();
-        let Some((more, chance)) = self.context.continued(&text, room, LEAST_MATCH_TO_EXTEND) else {
+        let Some((more, chance)) = continued_after(&self.context, history, &block.tokens, room, LEAST_MATCH_TO_EXTEND)
+        else {
             return block;
         };
-        DraftBlock {
-            chances: [block.chances, vec![chance; more.len()]].concat(),
-            tokens: [block.tokens, more].concat(),
-        }
+        let total = block.tokens.len() + more.len();
+        block.tokens.extend(more);
+        block.chances.resize(total, chance);
+        block
     }
 
     fn model_offer(
@@ -278,6 +394,38 @@ fn best_size(
     Offer { draft: tokens, promised: kept, gain }
 }
 
+fn continued_after(
+    context: &NgramSpeculator,
+    history: &[u32],
+    tail: &[u32],
+    tokens: usize,
+    least_match: usize,
+) -> Option<(Vec<u32>, f32)> {
+    let total = history.len() + tail.len();
+    if total < super::KEY_TOKENS {
+        return None;
+    }
+    let at = |idx: usize| if idx < history.len() { history[idx] } else { tail[idx - history.len()] };
+    let key = [at(total - 2), at(total - 1)];
+    let mut best: Option<(usize, usize)> = None;
+    let ends = std::iter::successors(context.last_end.get(&key).copied(), |&end| context.previous_end[end]);
+    for end in ends.take(super::MAX_CANDIDATES) {
+        let len = (0..super::MAX_MATCH_TOKENS.min(end + 1).min(total))
+            .take_while(|&back| at(end - back) == at(total - 1 - back))
+            .count();
+        if best.is_none_or(|(_, best_len)| len > best_len) {
+            best = Some((end, len));
+        }
+        if len == super::MAX_MATCH_TOKENS {
+            break;
+        }
+    }
+    let (end, len) = best.filter(|&(_, len)| len >= least_match)?;
+    let period = total - 1 - end;
+    let more = (0..tokens).map(|i| at(end + 1 + i % period)).collect();
+    Some((more, context.odds[super::match_class(len)].chance()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +453,40 @@ mod tests {
         });
         assert!(drafted.is_sorted_by(|a, b| a < b), "{drafted:?}");
         assert_eq!(drafted[2], 15);
+    }
+
+    fn model_runs(text: &[u32], start: usize, rounds: usize) -> usize {
+        let costs = PassCosts::new(false);
+        let mut spec = speculator();
+        let (mut at, mut runs) = (start, 0);
+        for _ in 0..rounds {
+            let draft = spec
+                .propose(&text[..at], ALONE, &costs, || {
+                    runs += 1;
+                    Ok(Some(DraftBlock { tokens: text[at..at + 15].to_vec(), chances: vec![0.95; 15] }))
+                })
+                .expect("propose");
+            let accepted = draft.iter().zip(&text[at..]).take_while(|(guess, real)| guess == real).count();
+            spec.record(draft.len(), accepted);
+            at += accepted + 1;
+        }
+        runs
+    }
+
+    #[test]
+    fn a_copy_that_would_have_been_right_takes_over_from_the_model() {
+        let passage = fresh_text(700);
+        let opening: Vec<u32> = (5000..5200).collect();
+        let text = [passage.clone(), opening, passage].concat();
+        let runs = model_runs(&text, 700, 40);
+        assert!(runs <= 20, "the drafter ran in {runs} of 40 rounds");
+    }
+
+    #[test]
+    fn a_copy_that_would_have_been_wrong_leaves_the_model_in_place() {
+        let text: Vec<u32> = (0..800u32).map(|i| if i % 3 == 2 { 5000 + i } else { i % 3 }).collect();
+        let runs = model_runs(&text, 100, 30);
+        assert!(runs >= 28, "the drafter ran in {runs} of 30 rounds");
     }
 
     #[test]

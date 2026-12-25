@@ -45,7 +45,7 @@ impl AddressRange {
         let mut base = 0u64;
         let status =
             unsafe { (inner.driver.cu_mem_address_reserve)(&mut base, pieces * PIECE_BYTES, PIECE_BYTES, 0, 0) };
-        inner.driver.check("cuMemAddressReserve", status)?;
+        inner.check("cuMemAddressReserve", status)?;
         Ok(Self {
             ctx: Rc::clone(inner),
             base: DevicePtr(base),
@@ -66,6 +66,28 @@ impl AddressRange {
 
     pub fn mapped_bytes(&self) -> usize {
         self.pieces.iter().filter(|&&piece| piece != Piece::Absent).count() * PIECE_BYTES
+    }
+
+    pub fn is_mapped(&self, index: usize) -> bool {
+        self.pieces.get(index).is_some_and(|&piece| piece != Piece::Absent)
+    }
+
+    pub fn unmap_piece(&mut self, index: usize) -> Result<()> {
+        let Some(&state) = self.pieces.get(index) else {
+            return Err(TandemError::invalid_input(
+                CONTEXT,
+                format!("piece {index} is outside a range of {} pieces", self.pieces.len()),
+            ));
+        };
+        if state == Piece::Absent {
+            return Ok(());
+        }
+        self.ctx.make_current()?;
+        let at = self.address_of(index);
+        let unmap = || unsafe { (self.ctx.driver.cu_mem_unmap)(at, PIECE_BYTES) };
+        self.ctx.check("cuMemUnmap", retry_while_not_ready(unmap, std::thread::sleep))?;
+        self.pieces[index] = Piece::Absent;
+        Ok(())
     }
 
     pub fn map_piece(&mut self, index: usize) -> Result<()> {
@@ -111,11 +133,11 @@ impl Drop for AddressRange {
         let mapped = (0..self.pieces.len()).filter(|&index| self.pieces[index] != Piece::Absent);
         let unmapped = mapped.map(|index| self.address_of(index)).try_for_each(|at| {
             let unmap = || unsafe { (driver.cu_mem_unmap)(at, PIECE_BYTES) };
-            driver.check("cuMemUnmap", retry_while_not_ready(unmap, std::thread::sleep))
+            self.ctx.check("cuMemUnmap", retry_while_not_ready(unmap, std::thread::sleep))
         });
         let freed = unmapped.and_then(|()| {
             let status = unsafe { (driver.cu_mem_address_free)(self.base.as_raw(), self.byte_len()) };
-            driver.check("cuMemAddressFree", status)
+            self.ctx.check("cuMemAddressFree", status)
         });
         if let Err(error) = freed {
             eprintln!("warning: {error}");
@@ -144,7 +166,7 @@ impl Drop for Backing<'_> {
         let release = || unsafe { (self.ctx.driver.cu_mem_release)(self.handle) };
         let status = retry_while_not_ready(release, std::thread::sleep);
         if status != CUDA_SUCCESS {
-            eprintln!("warning: {}", self.ctx.driver.error_for_code("cuMemRelease", status));
+            eprintln!("warning: {}", self.ctx.error_for_code("cuMemRelease", status));
         }
     }
 }
@@ -172,7 +194,7 @@ fn check_granularity(ctx: &ContextInner) -> Result<()> {
             CU_MEM_ALLOC_GRANULARITY_MINIMUM,
         )
     };
-    ctx.driver.check("cuMemGetAllocationGranularity", status)?;
+    ctx.check("cuMemGetAllocationGranularity", status)?;
     if granularity == 0 || !PIECE_BYTES.is_multiple_of(granularity) {
         return Err(TandemError::invalid_input(
             CONTEXT,
@@ -184,8 +206,8 @@ fn check_granularity(ctx: &ContextInner) -> Result<()> {
 
 fn check_memory(ctx: &ContextInner, call: &'static str, status: i32) -> Result<()> {
     match status {
-        CUDA_ERROR_OUT_OF_MEMORY => Err(ctx.driver.map_alloc_error(status, PIECE_BYTES)),
-        _ => ctx.driver.check(call, status),
+        CUDA_ERROR_OUT_OF_MEMORY => Err(ctx.map_alloc_error(status, PIECE_BYTES)),
+        _ => ctx.check(call, status),
     }
 }
 

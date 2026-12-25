@@ -1,6 +1,8 @@
 //! The inference engine. A forward pass takes a batch of token rows from any mix of sequences and
 //! leaves logits for the rows that asked for them.
 
+mod drafting;
+
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -11,7 +13,7 @@ use crate::kv_cache::{KV_BLOCK_SIZE, PagedKvManager};
 use crate::memory::vram_arena::{configure_l2_persisting_window, reset_l2_persisting_window};
 use crate::model::batch_graphs::{BatchGraphs, BatchShape, Stage};
 use crate::model::cpu_pass::{CpuPass, CpuRow};
-use crate::model::dflash::{DraftBlock, DraftModel, DraftPass};
+use crate::model::dflash::{DraftModel, DraftPass};
 use crate::model::gpu_pass::{GpuKernels, GpuPass, RowInputs};
 use crate::model::scratch::{BatchInputs, MAX_BATCH_ROWS, MAX_BATCH_SEQS, MAX_LOGIT_ROWS};
 use crate::model::stream::{STREAM_MIN_ROWS, StreamPass, StreamSlots, TouchedBlocks, WeightLane};
@@ -105,9 +107,9 @@ pub struct InferenceEngine {
     graph: CudaGraphRunner,
     far_graph: CudaGraphRunner,
     batch_graphs: BatchGraphs,
-    draft_graph: Option<CapturedGraph>,
+    draft_graphs: Vec<CapturedGraph>,
     kernels: GpuKernels,
-    drafter: Option<DraftModel>,
+    pub(super) drafter: Option<DraftModel>,
     costs: PassCosts,
     pub(super) model: LoadedModel,
     cpu: Option<CpuPass>,
@@ -121,6 +123,7 @@ pub struct InferenceEngine {
     outputs: Vec<RowOutput>,
     l2_window_mib: usize,
     l2_window_active: bool,
+    last_step_captured: bool,
     pcie: PcieTraffic,
 }
 
@@ -152,11 +155,25 @@ impl InferenceEngine {
         l2_window_mib: usize,
     ) -> Result<Self> {
         let kernels = GpuKernels::new(&ctx)?;
-        if kernels.attn.check_heads(KvDType::F16, &model.config).is_err() {
+        if kernels
+            .attn
+            .check_heads(
+                KvDType::F16,
+                model.config.num_heads,
+                model.config.num_kv_heads,
+                model.config.head_dim,
+            )
+            .is_err()
+        {
             model.stream_slots = None;
         }
         if model.split_plan.gpu_layers > 0 {
-            kernels.attn.check_heads(model.kv_dtype, &model.config)?;
+            kernels.attn.check_heads(
+                model.kv_dtype,
+                model.config.num_heads,
+                model.config.num_kv_heads,
+                model.config.head_dim,
+            )?;
         }
         let stream = ctx.create_stream()?;
         let l2_window_active = configure_l2_window(&ctx, &stream, &model, l2_window_mib)?;
@@ -168,18 +185,22 @@ impl InferenceEngine {
             far_graph: CudaGraphRunner::new(&ctx)?,
             batch_graphs: BatchGraphs::default(),
             costs: PassCosts::new(model.is_hybrid()),
-            draft_graph: None,
+            draft_graphs: Vec::new(),
             drafter,
             weight_lane: model.stream_slots.map(|_| WeightLane::new(&ctx)).transpose()?,
             table_rows: TableRows::for_model(&ctx, &model)?,
             stream_min_rows: STREAM_MIN_ROWS,
-            cpu: model.is_hybrid().then(|| CpuPass::new(&model.config)).transpose()?,
+            cpu: model
+                .is_hybrid()
+                .then(|| CpuPass::new(&model.config, model.stream_slots.is_some()))
+                .transpose()?,
             table_shadow: vec![u32::MAX; table_words],
             logits_host: ctx.alloc_pinned(logits_bytes)?,
             greedy_host: ctx.alloc_pinned(MAX_LOGIT_ROWS * size_of::<u32>())?,
             outputs: Vec::new(),
             l2_window_mib,
             l2_window_active,
+            last_step_captured: false,
             pcie: PcieTraffic::default(),
             stream,
             model,
@@ -188,7 +209,7 @@ impl InferenceEngine {
         if engine.cpu.is_none() {
             engine.capture_decode_graph(Reach::Near)?;
             engine.capture_decode_graph(Reach::Far)?;
-            engine.capture_draft_graph()?;
+            engine.capture_draft_graphs()?;
         }
         Ok(engine)
     }
@@ -268,6 +289,11 @@ impl InferenceEngine {
         self.graph.replays() + self.far_graph.replays()
     }
 
+    /// True if the most recent `forward_rows` step captured a new batch CUDA graph.
+    pub fn last_step_captured(&self) -> bool {
+        self.last_step_captured
+    }
+
     pub fn l2_window_mib(&self) -> usize {
         self.l2_window_mib
     }
@@ -330,6 +356,7 @@ impl InferenceEngine {
     pub fn forward_rows(&mut self, rows: &[BatchRow]) -> Result<()> {
         let started = Instant::now();
         self.outputs.clear();
+        self.last_step_captured = false;
         let batch = self.plan_batch(rows)?;
         self.upload_tables(&batch.seqs)?;
         let tokens: Vec<u32> = batch.rows.iter().map(|row| row.token).collect();
@@ -454,59 +481,6 @@ impl InferenceEngine {
         })
     }
 
-    fn capture_draft_graph(&mut self) -> Result<()> {
-        let Some(draft) = self.drafter.as_ref() else {
-            return Ok(());
-        };
-        let (kernels, target) = (&self.kernels, &self.model);
-        let graph = self.stream.capture(|stream| DraftPass { kernels, stream, target, draft }.draft_block())?;
-        self.draft_graph = Some(graph);
-        Ok(())
-    }
-
-    pub fn draft_block_size(&self) -> Option<usize> {
-        self.drafter.as_ref().map(DraftModel::block_size)
-    }
-
-    pub fn try_draft_block(&mut self, seq: u64, token: u32, pos: usize) -> Result<Option<DraftBlock>> {
-        let Some(size) = self.draft_block_size().filter(|size| pos + size <= self.config().max_context_length) else {
-            return Ok(None);
-        };
-        let kv = self.kv_mut();
-        let held = kv.block_table(seq).map_or(0, <[_]>::len);
-        let needed = PagedKvManager::blocks_for_tokens(pos + size);
-        let has_room = (held..needed).all(|block| kv.append_token_slot(seq, block * KV_BLOCK_SIZE + 1).is_ok());
-        let block = has_room.then(|| self.draft_block(seq, token, pos)).transpose();
-        self.kv_mut().truncate_sequence(seq, held * KV_BLOCK_SIZE)?;
-        block
-    }
-
-    pub fn draft_block(&mut self, seq: u64, token: u32, pos: usize) -> Result<DraftBlock> {
-        let started = Instant::now();
-        let invalid = |reason: String| TandemError::invalid_input("InferenceEngine::draft_block", reason);
-        let size = self.draft_block_size().ok_or_else(|| invalid("no draft model is loaded".to_string()))?;
-        let slots = self.model.kv_manager.block_table(seq).map_or(0, <[_]>::len) * KV_BLOCK_SIZE;
-        if pos + size > slots || token as usize >= self.model.config.vocab_size {
-            return Err(invalid(format!(
-                "token {token} at position {pos} needs {size} KV slots, sequence {seq} has {slots}"
-            )));
-        }
-        self.upload_tables(&[seq])?;
-        let tokens = self.drafter.as_ref().map(|drafter| drafter.block_tokens(token)).unwrap_or_default();
-        let sent = self.send_table_rows(&tokens);
-        let (Some(drafter), Some(graph)) = (self.drafter.as_mut(), self.draft_graph.as_ref()) else {
-            return Err(invalid("no draft model is loaded".to_string()));
-        };
-        drafter.write_request(token, pos as u32);
-        // SAFETY: the graph refers to buffers and modules that `self` owns, and the stream is synced below.
-        let ran = sent.and_then(|()| unsafe { graph.launch(&self.stream) });
-        let synced = self.stream.synchronize();
-        ran.and(synced)?;
-        let block = drafter.read_block();
-        self.costs.saw_block(started.elapsed().as_secs_f32() * 1000.0);
-        block
-    }
-
     fn replay_decode_graph(&mut self, row: BatchRow) -> Result<()> {
         let reach = Reach::of([row.pos + 1]);
         let inputs = &self.model.scratch.inputs;
@@ -569,7 +543,9 @@ impl InferenceEngine {
         };
         // SAFETY: the launches read only `shape` and what `self` owns at fixed addresses, and the
         // stream is synced before `forward_rows` returns.
-        unsafe { self.batch_graphs.launch(&self.stream, shape, record) }
+        let captured = unsafe { self.batch_graphs.launch(&self.stream, shape, record) }?;
+        self.last_step_captured |= captured;
+        Ok(())
     }
 
     fn run_hybrid(&mut self, batch: &Batch, rows: RowInputs) -> Result<()> {
@@ -627,7 +603,9 @@ impl InferenceEngine {
         let record = |stream: &CudaStream| launches(&GpuPass { kernels, stream, model, rows, greedy_out });
         // SAFETY: the launches read only `shape` and what `self` owns at fixed addresses, and the
         // stream is synced before the next stage and before `forward_rows` returns.
-        unsafe { self.batch_graphs.launch(&self.stream, shape, record) }
+        let captured = unsafe { self.batch_graphs.launch(&self.stream, shape, record) }?;
+        self.last_step_captured |= captured;
+        Ok(())
     }
 
     fn stream_cpu_layers(&mut self, batch: &Batch, rows: RowInputs, slots: StreamSlots) -> Result<()> {
@@ -677,6 +655,7 @@ impl InferenceEngine {
         let hidden = self.model.config.hidden_dim;
         let offset = self.model.scratch.x_f32_offset;
         let count = batch.rows.len();
+        cpu.ensure_rows(&self.model.config, count)?;
 
         let residual = &mut cpu.residual_mut()[..count * hidden];
         self.model.arena.copy_to_host_at(&self.ctx, offset, f32_bytes_mut(residual))?;

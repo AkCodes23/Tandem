@@ -4,7 +4,7 @@ use std::mem::offset_of;
 use crate::cuda::graph::DeviceStepState;
 use crate::cuda::{CudaContext, CudaFunction, CudaModule, CudaStream, DeviceBuffer, DevicePtr, LaunchConfig};
 use crate::error::{Result, TandemError};
-use crate::model::{KvDType, ModelConfig};
+use crate::kv_cache::KvDType;
 use crate::ops::{QK5_0, RopeLayout};
 use crate::ops::packed::act_blocks_launch;
 use crate::tensor::{DType, TensorView};
@@ -16,6 +16,9 @@ pub const FUSED_OPS_PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fused
 
 const DEFAULT_BLOCK_SIZE: u32 = 256;
 const MAX_BLOCK_THREADS: u32 = 1024;
+const GREEDY_SPLIT_MAX_ROWS: u32 = 32;
+const GREEDY_SPLIT_MAX_PARTS: u32 = 32;
+const GREEDY_SPLIT_MIN_COLS: u32 = 16_384;
 const GEMV_BLOCK_SIZE: u32 = 128; // 4 warps = 4 output rows per CTA
 const GEMV_WARPS_PER_BLOCK: u32 = GEMV_BLOCK_SIZE / 32;
 const DENSE_TILE_ROWS: u32 = 8;
@@ -456,13 +459,18 @@ impl AttentionOps {
     }
 
     /// Fails if no kernel can run the model's attention heads.
-    pub fn check_heads(&self, kv_dtype: KvDType, config: &ModelConfig) -> Result<()> {
+    pub fn check_heads(
+        &self,
+        kv_dtype: KvDType,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
         let row = match kv_dtype {
             KvDType::F16 => &self.row_f16,
             KvDType::Q8_0 => &self.row_q8_0,
         };
-        let [heads, kv_heads, head_dim] =
-            [config.num_heads, config.num_kv_heads, config.head_dim].map(|n| n as i32);
+        let [heads, kv_heads, head_dim] = [num_heads, num_kv_heads, head_dim].map(|n| n as i32);
         row.for_heads(heads, kv_heads, head_dim).map(|_| ())
     }
 
@@ -1019,6 +1027,9 @@ pub struct GpuOps {
     fn_rope_neox_f32: CudaFunction,
     fn_swiglu_f32: CudaFunction,
     fn_greedy_tokens_f32: CudaFunction,
+    fn_greedy_tokens_stage1_f32: CudaFunction,
+    fn_greedy_tokens_stage2_u64: CudaFunction,
+    greedy_partials: DeviceBuffer,
     fn_softmax_rows_f32: CudaFunction,
     fn_add_residual_f32: CudaFunction,
     fn_f32_to_f16_vec: CudaFunction,
@@ -1044,6 +1055,11 @@ impl GpuOps {
         let fn_rope_neox_f32 = ops_module.function("rope_neox_f32")?;
         let fn_swiglu_f32 = ops_module.function("swiglu_f32")?;
         let fn_greedy_tokens_f32 = ops_module.function("greedy_tokens_f32")?;
+        let fn_greedy_tokens_stage1_f32 = ops_module.function("greedy_tokens_stage1_f32")?;
+        let fn_greedy_tokens_stage2_u64 = ops_module.function("greedy_tokens_stage2_u64")?;
+        let greedy_partials_bytes =
+            (GREEDY_SPLIT_MAX_ROWS * GREEDY_SPLIT_MAX_PARTS) as usize * size_of::<u64>();
+        let greedy_partials = ctx.alloc(greedy_partials_bytes)?;
         let fn_softmax_rows_f32 = ops_module.function("softmax_rows_f32")?;
         let fn_add_residual_f32 = ops_module.function("add_residual_f32")?;
         let fn_f32_to_f16_vec = ops_module.function("f32_to_f16_vec")?;
@@ -1063,6 +1079,9 @@ impl GpuOps {
             fn_rope_neox_f32,
             fn_swiglu_f32,
             fn_greedy_tokens_f32,
+            fn_greedy_tokens_stage1_f32,
+            fn_greedy_tokens_stage2_u64,
+            greedy_partials,
             fn_softmax_rows_f32,
             fn_add_residual_f32,
             fn_f32_to_f16_vec,
@@ -1286,6 +1305,45 @@ impl GpuOps {
         ensure_non_null(CONTEXT, "tokens", tokens)?;
         ensure_positive_u32(CONTEXT, "rows", rows)?;
         ensure_positive_u32(CONTEXT, "cols", cols)?;
+
+        if rows <= GREEDY_SPLIT_MAX_ROWS && cols >= GREEDY_SPLIT_MIN_COLS {
+            let parts = (GREEDY_SPLIT_MAX_PARTS / rows.min(4)).clamp(4, GREEDY_SPLIT_MAX_PARTS);
+            let mut logits_raw = logits.as_raw();
+            let mut partials_raw = self.greedy_partials.ptr().as_raw();
+            let mut rows_arg = rows;
+            let mut cols_arg = cols;
+            let mut params1: [*mut c_void; 4] = [
+                ptr_arg(&mut logits_raw),
+                ptr_arg(&mut partials_raw),
+                ptr_arg(&mut rows_arg),
+                ptr_arg(&mut cols_arg),
+            ];
+            let cfg1 = LaunchConfig {
+                grid: [parts, rows, 1],
+                block: [DEFAULT_BLOCK_SIZE, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: Parameter order and types match greedy_tokens_stage1_f32 in kernels/ops.cu.
+            unsafe { self.fn_greedy_tokens_stage1_f32.launch(stream, cfg1, &mut params1) }?;
+
+            let mut partials_raw = self.greedy_partials.ptr().as_raw();
+            let mut tokens_raw = tokens.as_raw();
+            let mut rows_arg = rows;
+            let mut parts_arg = parts;
+            let mut params2: [*mut c_void; 4] = [
+                ptr_arg(&mut partials_raw),
+                ptr_arg(&mut tokens_raw),
+                ptr_arg(&mut rows_arg),
+                ptr_arg(&mut parts_arg),
+            ];
+            let cfg2 = LaunchConfig {
+                grid: [rows, 1, 1],
+                block: [32, 1, 1],
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: Parameter order and types match greedy_tokens_stage2_u64 in kernels/ops.cu.
+            return unsafe { self.fn_greedy_tokens_stage2_u64.launch(stream, cfg2, &mut params2) };
+        }
 
         let mut logits_raw = logits.as_raw();
         let mut tokens_raw = tokens.as_raw();

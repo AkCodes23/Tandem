@@ -21,24 +21,30 @@ struct DraftTile {
     unsigned int max_len;
 };
 
+TANDEM_DEVICE_INLINE unsigned int choices_per_user(unsigned int block) {
+    return 1u + (block - 1u) * TOP_K;
+}
+
 extern "C" __global__ void dflash_begin(
-    const DraftRequest* __restrict__ request, unsigned int* __restrict__ token_ids,
+    const DraftRequest* __restrict__ requests, unsigned int* __restrict__ token_ids,
     unsigned int* __restrict__ positions, unsigned int* __restrict__ seq_lens,
-    unsigned int* __restrict__ row_table, DraftTile* __restrict__ tile,
-    unsigned int* __restrict__ anchor, unsigned int rows
+    unsigned int* __restrict__ row_table, DraftTile* __restrict__ tiles,
+    unsigned int* __restrict__ choices, unsigned int block
 ) {
-    const unsigned int row = threadIdx.x;
-    if (row >= rows) {
+    const unsigned int user = blockIdx.x;
+    const unsigned int step = threadIdx.x;
+    if (step >= block) {
         return;
     }
-    const DraftRequest r = *request;
-    token_ids[row] = row == 0u ? r.token : r.mask_token;
-    positions[row] = r.position + row;
-    seq_lens[row] = r.position + rows;
+    const DraftRequest r = requests[user];
+    const unsigned int row = user * block + step;
+    token_ids[row] = step == 0u ? r.token : r.mask_token;
+    positions[row] = r.position + step;
+    seq_lens[row] = r.position + block;
     row_table[row] = r.table;
-    if (row == 0u) {
-        *tile = DraftTile{0u, rows, r.table, r.position + rows};
-        *anchor = r.token;
+    if (step == 0u) {
+        tiles[user] = DraftTile{row, block, r.table, r.position + block};
+        choices[user * choices_per_user(block)] = r.token;
     }
 }
 
@@ -62,13 +68,15 @@ struct BlockConv {
     unsigned int cols;
     unsigned int taps;
     unsigned int group;
+    unsigned int block;
     unsigned int side;
 
     TANDEM_DEVICE_INLINE float at(unsigned int row, unsigned int col) const {
         const unsigned int groups = cols / group;
         const float* row_dynamic = dynamic + static_cast<u64>(row) * 2u * taps * groups;
+        const unsigned int step = row % block;
         float sum = 0.0f;
-        for (unsigned int tap = 0; tap < taps && tap <= row; ++tap) {
+        for (unsigned int tap = 0; tap < taps && tap <= step; ++tap) {
             const unsigned int index = side * taps + tap;
             const float weight = row_dynamic[index * groups + col / group] + base[index * cols + col];
             sum += weight * hidden[static_cast<u64>(row - tap) * cols + col];
@@ -79,32 +87,34 @@ struct BlockConv {
 
 extern "C" __global__ void dflash_conv_acts(
     const float* __restrict__ hidden, const float* __restrict__ dynamic, const float* __restrict__ base,
-    void* __restrict__ out, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group
+    void* __restrict__ out, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group,
+    unsigned int block
 ) {
     const TandemActBlock at = tandem_act_block(rows, cols);
     if (at.row >= rows) {
         return;
     }
-    const BlockConv conv{hidden, dynamic, base, cols, taps, group, 0u};
+    const BlockConv conv{hidden, dynamic, base, cols, taps, group, block, 0u};
     const unsigned int col = at.block * 32u + (threadIdx.x & 31u);
     tandem_store_act_block(out, conv.at(at.row, col), at.row, at.block, cols);
 }
 
 extern "C" __global__ void dflash_conv_add(
     const float* __restrict__ hidden, const float* __restrict__ dynamic, const float* __restrict__ base,
-    float* __restrict__ x, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group
+    float* __restrict__ x, unsigned int rows, unsigned int cols, unsigned int taps, unsigned int group,
+    unsigned int block
 ) {
     const unsigned int row = blockIdx.y;
     const unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < rows && col < cols) {
-        const BlockConv conv{hidden, dynamic, base, cols, taps, group, 1u};
+        const BlockConv conv{hidden, dynamic, base, cols, taps, group, block, 1u};
         x[static_cast<u64>(row) * cols + col] += conv.at(row, col);
     }
 }
 
 TANDEM_DEVICE_INLINE u64 candidate_key(float value, unsigned int index) {
     if (value != value) {
-        return 0ull;
+        return ~0ull;
     }
     const int bits = __float_as_int(value + 0.0f);
     const unsigned int order =
@@ -137,15 +147,14 @@ TANDEM_DEVICE_INLINE u64 block_max(u64 key, u64* warp_best) {
 }
 
 extern "C" __global__ void dflash_candidates(
-    const float* __restrict__ logits, unsigned int* __restrict__ tokens, float* __restrict__ values,
-    unsigned int rows, unsigned int vocab
+    const float* __restrict__ logits, unsigned int* __restrict__ choices, float* __restrict__ values,
+    unsigned int block, unsigned int vocab
 ) {
     __shared__ u64 warp_best[TOP_K_THREADS / 32u];
-    const unsigned int row = blockIdx.x;
-    if (row >= rows) {
-        return;
-    }
-    const float* row_logits = logits + static_cast<u64>(row) * vocab;
+    const unsigned int step = blockIdx.x;
+    const unsigned int user = blockIdx.y;
+    const unsigned int first = user * choices_per_user(block) + 1u + step * TOP_K;
+    const float* row_logits = logits + static_cast<u64>(user * block + 1u + step) * vocab;
     u64 kept[TOP_K];
     for (unsigned int k = 0; k < TOP_K; ++k) {
         kept[k] = 0ull;
@@ -167,26 +176,39 @@ extern "C" __global__ void dflash_candidates(
         const u64 best = block_max(mine, warp_best);
         next += (mine == best && best != 0ull) ? 1u : 0u;
         if (threadIdx.x == 0u) {
-            tokens[row * TOP_K + k] = best == 0ull ? 0u : ~static_cast<unsigned int>(best);
-            values[row * TOP_K + k] = best == 0ull ? __int_as_float(static_cast<int>(NEGATIVE_INFINITY_BITS)) : candidate_value(best);
+            if (best == ~0ull) {
+                choices[first + k] = 0xFFFFFFFFu;
+                values[first + k] = TANDEM_QUIET_NAN_F32;
+            } else if (best == 0ull) {
+                choices[first + k] = 0u;
+                values[first + k] = __int_as_float(static_cast<int>(NEGATIVE_INFINITY_BITS));
+            } else {
+                choices[first + k] = ~static_cast<unsigned int>(best);
+                values[first + k] = candidate_value(best);
+            }
         }
     }
 }
 
 extern "C" __global__ void dflash_walk(
-    const unsigned int* __restrict__ tokens, const float* __restrict__ values,
+    const unsigned int* __restrict__ choices, const float* __restrict__ values,
     const float* __restrict__ previous, const float* __restrict__ next, const float* __restrict__ gate,
-    unsigned int* __restrict__ out_tokens, float* __restrict__ out_chances, unsigned int steps,
-    unsigned int rank
+    unsigned int* __restrict__ out, unsigned int block, unsigned int rank
 ) {
     __shared__ float scores[WALK_WARPS];
     const unsigned int candidate = threadIdx.x >> 5u;
     const unsigned int lane = threadIdx.x & 31u;
-    unsigned int from = 0u;
+    const unsigned int user = blockIdx.x;
+    const unsigned int steps = block - 1u;
+    const unsigned int anchor = user * choices_per_user(block);
+    unsigned int* out_tokens = out + user * 2u * steps;
+    float* out_chances = reinterpret_cast<float*>(out_tokens + steps);
+    unsigned int from = anchor;
     for (unsigned int step = 0; step < steps; ++step) {
+        const unsigned int first = anchor + 1u + step * TOP_K;
         const float* p = previous + static_cast<u64>(from) * rank;
-        const float* n = next + static_cast<u64>(step * TOP_K + candidate) * rank;
-        const float* g = gate + static_cast<u64>(step) * rank;
+        const float* n = next + static_cast<u64>(first + candidate) * rank;
+        const float* g = gate + static_cast<u64>(user * block + 1u + step) * rank;
         float sum = 0.0f;
         for (unsigned int r = lane; r < rank; r += 32u) {
             sum += p[r] * g[r] * n[r];
@@ -196,7 +218,7 @@ extern "C" __global__ void dflash_walk(
             sum += __shfl_xor_sync(0xFFFFFFFFu, sum, offset);
         }
         if (lane == 0u) {
-            scores[candidate] = sum + values[step * TOP_K + candidate];
+            scores[candidate] = sum + values[first + candidate];
         }
         __syncthreads();
         unsigned int best = 0u;
@@ -208,10 +230,10 @@ extern "C" __global__ void dflash_walk(
             for (unsigned int k = 0; k < TOP_K; ++k) {
                 total += expf(scores[k] - scores[best]);
             }
-            out_tokens[step] = tokens[step * TOP_K + best];
+            out_tokens[step] = choices[first + best];
             out_chances[step] = 1.0f / total;
         }
         __syncthreads();
-        from = 1u + step * TOP_K + best;
+        from = first + best;
     }
 }

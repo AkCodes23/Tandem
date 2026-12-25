@@ -1,12 +1,12 @@
 # TANDEM
 
-**v0.2.0 · In development** · [Release notes](docs/releases/0.2.0.md) · [Benchmarks](docs/BENCHMARKS.md) · [Getting started](docs/GETTING_STARTED.md)
+**v0.2.1** · [Release notes](docs/releases/0.2.1.md) · [Benchmarks](docs/BENCHMARKS.md) · [Getting started](docs/GETTING_STARTED.md)
 
 TANDEM runs language models on a Windows laptop. It uses the graphics card (GPU) and the processor (CPU) together. It is one program written in Rust and CUDA, without third-party Rust libraries, and it includes a server for the OpenAI and Anthropic APIs. This page compares it with llama.cpp, a widely used program for the same job.
 
 ![A laptop's circuit board seen up close: the bare graphics chip on the left in blue light, two processor chips and a memory chip on the right in orange light, glowing lanes between them, and five glass tiles that read: Light travels faster than sound](docs/images/hero.jpg)
 
-[Results](#results) · [New in 0.2.0](#new-in-020) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Models](#models) · [Limits](#limits) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Licence](#licence)
+[Results](#results) · [New in 0.2.1](#new-in-021) · [New in 0.2.0](#new-in-020) · [Quick start](#quick-start) · [How it works](#how-it-works) · [Models](#models) · [Limits](#limits) · [Roadmap](#roadmap) · [Documentation](#documentation) · [Licence](#licence)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/live-dark.svg">
@@ -20,7 +20,7 @@ The picture replays a recording at real speed. 16 people ask Qwen2.5-3B at the s
   <img src="docs/images/glance-light.svg" alt="Four results of version 0.2.0. Code, 8B, 1 user: 246 tok/s, against 247 for version 0.1.0 and 206 for llama.cpp. Code, 8B, 2 users: 350 tok/s, against 251 for version 0.1.0 and 317 for llama.cpp. 8B asked for 32,768 tokens: 69 tok/s, against 36 for version 0.1.0 and 62 for llama.cpp. 4 users share a text, 8B: 1.2 s, against 3.2 s for version 0.1.0 and 1.4 s for llama.cpp." width="880">
 </picture>
 
-The large numbers are from version 0.2.0. A token is a word or a part of a word, and "tok/s" means tokens per second. "8B" is the model Qwen3-8B. The first two cards use a drafter, a small model that proposes the next tokens. In the third card 0.2.0 keeps about 25,000 of the 32,768 tokens, and llama.cpp keeps all.
+The large numbers in the chart above are from version 0.2.0. A token is a word or a part of a word, and "tok/s" means tokens per second. "8B" is the model Qwen3-8B. The first two cards use a drafter, a small model that proposes the next tokens. In the third card 0.2.0 keeps 25,056 of the 32,768 tokens, and llama.cpp keeps all 32,768. Verified clock-gated 0.2.1 results are in [Benchmarks](docs/BENCHMARKS.md#version-021) and [Release notes for 0.2.1](docs/releases/0.2.1.md).
 
 > **This is an early version.** It was built for and tested on one laptop: an RTX 5050 with 8 GB, a Ryzen 9 8940HX and 16 GB of memory. Options may change before 1.0.
 
@@ -36,7 +36,8 @@ TANDEM 0.1.0, TANDEM 0.2.0 and llama.cpp b13581 ran on the same laptop on 24 Dec
 - **How to read it.** The three columns are the measured values. A blue bar shows how much faster 0.2.0 is than llama.cpp, and an orange bar how much slower. "Level" means a difference of up to 2%. For times, "21% faster" means that llama.cpp took 21% longer.
 - **Models.** "8B" is Qwen3-8B and "3B" is Qwen2.5-3B, both at 4 bits. With default settings TANDEM copies drafts from the chat on the 3B, and llama.cpp does not draft.
 - **Drafting.** In the rows with a drafter both programs draft. llama.cpp ran with up to 7 and with up to 15 drafted tokens, and each row shows its faster setting. "One more edit text" has only the limit of 15.
-- **Long context.** In the rows with "0.2.0 keeps 25,000 tokens", llama.cpp and 0.1.0 keep all 32,768.
+- **Long context.** In the rows with "0.2.0 keeps 25,000 tokens", TANDEM 0.2.0 keeps 25,056 tokens and llama.cpp and 0.1.0 keep all 32,768.
+- **Reasoning.** On Qwen3-8B, reasoning rows ran with thinking disabled (`/no_think`).
 - **Several users.** The speed is for all users together.
 - **In total.** Version 0.2.0 is faster in 22 of 30 rows, level in 1 and slower in 7. For one user it is as fast as 0.1.0, except with a long context.
 
@@ -89,11 +90,23 @@ On the left, other users wait while the engine reads one user's long prompt. TAN
 
 [After idle time](docs/BENCHMARKS.md#after-idle-time) the driver often holds the GPU at half its clock speed for about 20 seconds. This affects TANDEM in most runs. llama.cpp is also faster in some [chats with several turns](docs/BENCHMARKS.md#chats-with-several-turns).
 
+## New in 0.2.1
+
+Version 0.2.1 builds on 0.2.0 with shared multi-user drafting, kernel and scratch memory optimizations, prompt caching alongside a drafter, and chat history recovery. In clock-gated benchmarks on the RTX 5050 Laptop, 4-user Qwen3-8B plus DFlash2 leads llama.cpp by `+17%` to `+48%` across all five tasks, and 16-user Qwen2.5-3B reaches `1,908 tok/s` (`+51%` over llama.cpp). See [Benchmarks](docs/BENCHMARKS.md#version-021) and the [release notes for 0.2.1](docs/releases/0.2.1.md).
+
+- **Shared drafter passes.** `src/speculative/together.rs` drafts for up to four users in one drafter pass, and for five to eight users in two shared passes. A user with a nearly sure copy from the chat keeps that copy.
+- **Prompt-chunk draft room.** `src/scheduler/batcher/draft_room.rs` takes draft rows from the active prompt chunk, at most half of the chunk, so drafts do not push a pass past its normal size.
+- **Drafter KV persistence.** `prefix_store` saves and restores draft model KV state alongside the main model when `--prompt-cache` is enabled, and reports saved files that cannot be used or restored.
+- **Kernel, memory, and streaming optimizations.** Register-cached RMSNorm, multi-SM parallel `greedy_tokens_f32`, gated FFN scratch shrinking (`-22.90 MiB` on 8B plus DFlash2, `-35.20 MiB` on 3B), and coalesced SSE streaming.
+- **Cut tool call recovery.** TANDEM now accepts unfinished tool call JSON in chat history as a JSON string and treats empty arguments as an empty object, so later turns do not fail with HTTP 400.
+
+See the [release notes for 0.2.1](docs/releases/0.2.1.md) for details and verification results.
+
 ## New in 0.2.0
 
 | Change | 0.1.0 | 0.2.0 |
 |---|---|---|
-| Qwen3-8B asked for 32,768 tokens | Six layers moved to the CPU, 36 tokens per second | Context shortened to about 25,000 tokens, all layers on the GPU, 69 tokens per second |
+| Qwen3-8B asked for 32,768 tokens | Six layers moved to the CPU, 36 tokens per second | Context shortened to 25,056 tokens, all layers on the GPU, 69 tokens per second |
 | Four users send the same long text | Read four times, last answer after 3.2 s | Read once, last answer after 1.2 s |
 | Two users with a drafter | The second user got drafts less often | Both get them equally often, 16 to 39% faster |
 | 30 short questions without a length limit | 4 answered | All 30 answered |
@@ -187,10 +200,10 @@ With the 16-bit KV cache, the token probabilities are close to the reference on 
 
 | Next | About | State |
 |---|---|---|
-| Longer contexts | Keep an 8B model whole on the GPU beyond about 25,000 tokens | Planned |
+| Longer contexts | Keep an 8B model whole on the GPU beyond 25,056 tokens | Planned |
 | Agents | Longer tasks with real agent programs | Next |
-| Low clocks | Find out why the driver slows the GPU down | Open question |
-| Drafting for more than two users | With four users it gains little so far, and llama.cpp is faster in four of five tasks | Planned |
+| Low clocks | Find out why the driver slows the GPU down during idle pauses and steady work | Open question |
+| Shared drafting benchmarks | `src/speculative/together.rs` now shares drafter passes for up to 8 users; multi-round and equal-cache reruns against llama.cpp are pending | Shipped in 0.2.1, benchmarks pending |
 | More models | Smaller models that suit 8 GB cards | Planned |
 
 ## Documentation
@@ -200,6 +213,7 @@ With the 16-bit KV cache, the token probabilities are close to the reference on 
 | [Getting started](docs/GETTING_STARTED.md) | Requirements, building, every option, the HTTP API and common errors |
 | [How TANDEM works](docs/ARCHITECTURE.md) | The path of a request, the KV cache, drafting, split models and memory rules |
 | [Benchmarks](docs/BENCHMARKS.md) | All results against llama.cpp with their settings |
+| [Release notes 0.2.1](docs/releases/0.2.1.md) | Shared drafting, draft room, drafter KV persistence, cut tool call recovery, and pending benchmarks |
 | [Release notes 0.2.0](docs/releases/0.2.0.md) | What is new, how it compares and how to update |
 | [Release notes 0.1.0](docs/releases/0.1.0.md) | The first version and its results |
 | [Changelog](CHANGELOG.md) | A short list of changes for each version |

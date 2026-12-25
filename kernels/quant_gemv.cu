@@ -1,19 +1,5 @@
 #include "common.cuh"
 
-// Self-contained IEEE-754 half helpers (NVRTC-safe, no system headers).
-
-TANDEM_DEVICE_INLINE float f16_to_f32(unsigned short h) {
-    float f;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    return f;
-}
-
-TANDEM_DEVICE_INLINE unsigned short f32_to_f16(float f) {
-    unsigned short h;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
-    return h;
-}
-
 TANDEM_DEVICE_INLINE float tandem_warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -54,7 +40,7 @@ extern "C" __global__ void gemv_f16_f32(
         w + static_cast<unsigned long long>(row) * static_cast<unsigned long long>(in_dim);
     float acc = 0.0f;
     for (unsigned int col = lane; col < in_dim; col += 32u) {
-        acc += f16_to_f32(w_row[col]) * x[col];
+        acc += tandem_half_to_float(w_row[col]) * x[col];
     }
 
     acc = tandem_warp_reduce_sum(acc);
@@ -82,7 +68,7 @@ extern "C" __global__ void gemm_f16_f32(
     const unsigned short* w_row = w + static_cast<unsigned long long>(out) * in_dim;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (unsigned int col = lane; col < in_dim; col += 32u) {
-        const float wv = f16_to_f32(w_row[col]);
+        const float wv = tandem_half_to_float(w_row[col]);
         #pragma unroll
         for (unsigned int r = 0; r < 8u; ++r) {
             if (row0 + r < n_rows) {
@@ -134,7 +120,7 @@ extern "C" __global__ void dequant_q5_0_to_f16(
             const unsigned int xh_1 = (qh >> (j + 12u)) & 0x10u;
             q = static_cast<int>((blk->qs[j] >> 4u) | xh_1) - 16;
         }
-        dst_f16[elem] = f32_to_f16(f16_to_f32(blk->d_f16) * static_cast<float>(q));
+        dst_f16[elem] = tandem_float_to_half(tandem_half_to_float(blk->d_f16) * static_cast<float>(q));
     }
 }
 

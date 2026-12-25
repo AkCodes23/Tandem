@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use tandem::ops::{GpuOps, PackedOps, RopeLayout, RowBuffer};
+use tandem::ops::{FusedOps, GpuOps, PackedOps, RopeLayout, RowBuffer};
 use tandem::tensor::DType;
 use tandem::{CudaContext, DeviceOrdinal};
 
@@ -238,5 +238,100 @@ fn quantized_multiply_matches_pytorch() {
         let diff = max_abs_diff(&y_out, &y_ref);
         eprintln!("{name} packed multiply diff={diff:.6e} (tol={tol:.1e})");
         assert!(diff < tol, "{name} packed multiply diff={diff} (tol={tol})");
+    }
+}
+
+#[test]
+fn fused_rmsnorm_fast_and_fallback_paths_match_reference() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let ctx = CudaContext::new(DeviceOrdinal(0)).expect("cuda ctx");
+    let stream = ctx.create_stream().expect("stream");
+    let ops = GpuOps::new(&ctx).expect("GpuOps");
+    let fused = FusedOps::new(&ctx).expect("FusedOps");
+    let packer = PackedOps::new(&ctx).expect("PackedOps");
+
+    let rows = 3u32;
+    let eps = 1e-5f32;
+    for &cols in &[64usize, 896, 2048, 4096, 5120] {
+        let n = rows as usize * cols;
+        let x: Vec<f32> = (0..n).map(|i| ((i * 17 + cols) as f32 * 0.013).sin() * 1.5).collect();
+        let res: Vec<f32> = (0..n).map(|i| ((i * 31 + 7) as f32 * 0.019).cos() * 0.8).collect();
+        let w: Vec<f32> = (0..cols).map(|i| 0.5 + ((i * 11) as f32 * 0.023).sin() * 0.4).collect();
+        let to_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+        // Reference fused_add_rmsnorm_f32: x_out = x + res, out = rmsnorm(x + res, w).
+        let mut expected_x = vec![0.0f32; n];
+        let mut expected_out = vec![0.0f32; n];
+        for r in 0..rows as usize {
+            let off = r * cols;
+            let mut sum_sq = 0.0f32;
+            for c in 0..cols {
+                let v = x[off + c] + res[off + c];
+                expected_x[off + c] = v;
+                sum_sq += v * v;
+            }
+            let inv_rms = 1.0f32 / (sum_sq / cols as f32 + eps).sqrt();
+            for c in 0..cols {
+                expected_out[off + c] = expected_x[off + c] * inv_rms * w[c];
+            }
+        }
+
+        let mut d_x = ctx.alloc(n * 4).unwrap();
+        let mut d_res = ctx.alloc(n * 4).unwrap();
+        let mut d_w = ctx.alloc(cols * 4).unwrap();
+        let d_out = ctx.alloc(n * 4).unwrap();
+        d_x.copy_from_host(&to_bytes(&x)).unwrap();
+        d_res.copy_from_host(&to_bytes(&res)).unwrap();
+        d_w.copy_from_host(&to_bytes(&w)).unwrap();
+
+        fused
+            .fused_add_rmsnorm_f32(&stream, d_x.ptr(), d_res.ptr(), d_w.ptr(), d_out.ptr(), rows, cols as u32, eps)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let got_x = common::download_f32(&stream, &d_x, n);
+        let got_out = common::download_f32(&stream, &d_out, n);
+        assert!(max_abs_diff(&got_x, &expected_x) < 1e-5, "cols={cols} add_rmsnorm_f32 x");
+        assert!(max_abs_diff(&got_out, &expected_out) < 1e-4, "cols={cols} add_rmsnorm_f32 out");
+
+        // Compare fused_rmsnorm_acts against rmsnorm_f32 + quantize_acts.
+        let rows_u = rows as usize;
+        let ref_acts = common::quantize_acts(&ctx, &stream, &packer, &got_out, rows_u, cols);
+        let ref_raw = common::used_blocks(
+            &common::decode_acts(&common::read_acts(&ref_acts, rows_u, cols), rows_u, cols),
+            rows_u,
+            cols,
+        );
+
+        let acts_bytes = tandem::ops::packed_acts_bytes(rows_u, cols);
+        let d_acts_fused = common::guarded(&ctx, acts_bytes, 0);
+        let mut d_x2 = ctx.alloc(n * 4).unwrap();
+        d_x2.copy_from_host(&to_bytes(&x)).unwrap();
+        fused
+            .fused_add_rmsnorm_acts(&stream, d_x2.ptr(), d_res.ptr(), d_w.ptr(), d_acts_fused.ptr(), rows, cols as u32, eps)
+            .unwrap();
+        stream.synchronize().unwrap();
+        common::assert_guard_intact(&d_acts_fused, acts_bytes, "fused_add_rmsnorm_acts");
+        let got_acts = common::used_blocks(
+            &common::decode_acts(&common::read_acts(&d_acts_fused, rows_u, cols), rows_u, cols),
+            rows_u,
+            cols,
+        );
+        assert_eq!(got_acts, ref_raw, "cols={cols} fused_add_rmsnorm_acts byte mismatch");
+
+        let d_acts_no_add = common::guarded(&ctx, acts_bytes, 0);
+        let mut d_x3_mut = ctx.alloc(n * 4).unwrap();
+        d_x3_mut.copy_from_host(&to_bytes(&expected_x)).unwrap();
+        ops.rmsnorm_f32(&stream, d_x3_mut.ptr(), d_w.ptr(), d_out.ptr(), rows, cols as u32, eps).unwrap();
+        fused
+            .fused_rmsnorm_acts(&stream, d_x3_mut.ptr(), d_w.ptr(), d_acts_no_add.ptr(), rows, cols as u32, eps)
+            .unwrap();
+        stream.synchronize().unwrap();
+        common::assert_guard_intact(&d_acts_no_add, acts_bytes, "fused_rmsnorm_acts");
+        let got_no_add = common::used_blocks(
+            &common::decode_acts(&common::read_acts(&d_acts_no_add, rows_u, cols), rows_u, cols),
+            rows_u,
+            cols,
+        );
+        assert_eq!(got_no_add, ref_raw, "cols={cols} fused_rmsnorm_acts byte mismatch");
     }
 }

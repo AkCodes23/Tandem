@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, PoisonError, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -98,6 +99,53 @@ pub struct HealthSnapshot {
     pub kv_utilization_pct: f64,
     pub prefix_hit_rate_pct: f64,
     pub slowdown: f64,
+    pub drafted_rows: u64,
+    pub accepted_rows: u64,
+    pub failed_drafts: u64,
+    pub grammar_waits: u64,
+    pub prompt_restored_blocks: u64,
+    pub prompt_saved_blocks: u64,
+    pub prompt_refused_files: u64,
+    pub prompt_files_of_other_settings: u64,
+    pub prompt_failed_writes: u64,
+    pub prompt_failed_deletes: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct SharedState {
+    health: Arc<RwLock<HealthSnapshot>>,
+    models: Arc<RwLock<Vec<ModelEntry>>>,
+    prompt_tokens: Arc<RwLock<HashMap<u64, usize>>>,
+}
+
+impl SharedState {
+    pub fn set_health(&self, snapshot: HealthSnapshot) {
+        *self.health.write().unwrap_or_else(PoisonError::into_inner) = snapshot;
+    }
+
+    pub fn health(&self) -> HealthSnapshot {
+        self.health.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn set_models(&self, models: Vec<ModelEntry>) {
+        *self.models.write().unwrap_or_else(PoisonError::into_inner) = models;
+    }
+
+    pub fn models(&self) -> Vec<ModelEntry> {
+        self.models.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn record_prompt_tokens(&self, req_id: u64, tokens: usize) {
+        self.prompt_tokens.write().unwrap_or_else(PoisonError::into_inner).insert(req_id, tokens);
+    }
+
+    pub fn remove_prompt_tokens(&self, req_id: u64) {
+        self.prompt_tokens.write().unwrap_or_else(PoisonError::into_inner).remove(&req_id);
+    }
+
+    pub fn prompt_tokens(&self, req_id: u64) -> Option<usize> {
+        self.prompt_tokens.read().unwrap_or_else(PoisonError::into_inner).get(&req_id).copied()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +197,9 @@ pub trait EngineBackend: Send + Sync + 'static {
     fn count_tokens(&self, _request: CompletionRequest) -> std::result::Result<usize, RejectInfo> {
         Err(RejectInfo::Unavailable { reason: "this server cannot count tokens".to_string() })
     }
+    fn prompt_tokens(&self, _req_id: u64) -> Option<usize> {
+        None
+    }
 }
 
 /// Adapts an `mpsc::Sender<EngineCommand>` (owned by the single-threaded CUDA
@@ -157,6 +208,7 @@ pub trait EngineBackend: Send + Sync + 'static {
 pub struct ChannelBackend {
     tx: mpsc::Sender<EngineCommand>,
     reply_timeout: Duration,
+    shared: Option<SharedState>,
 }
 
 impl ChannelBackend {
@@ -164,11 +216,17 @@ impl ChannelBackend {
         Self {
             tx,
             reply_timeout: Duration::from_secs(10),
+            shared: None,
         }
     }
 
     pub fn with_timeout(tx: mpsc::Sender<EngineCommand>, reply_timeout: Duration) -> Self {
-        Self { tx, reply_timeout }
+        Self { tx, reply_timeout, shared: None }
+    }
+
+    pub fn with_shared(mut self, shared: SharedState) -> Self {
+        self.shared = Some(shared);
+        self
     }
 }
 
@@ -205,6 +263,12 @@ impl EngineBackend for ChannelBackend {
     }
 
     fn health(&self) -> HealthSnapshot {
+        if let Some(shared) = &self.shared {
+            let snap = shared.health();
+            if !snap.status.is_empty() {
+                return snap;
+            }
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         if self.tx.send(EngineCommand::Health { reply_tx }).is_err() {
             return HealthSnapshot {
@@ -229,6 +293,12 @@ impl EngineBackend for ChannelBackend {
     }
 
     fn models(&self) -> Vec<ModelEntry> {
+        if let Some(shared) = &self.shared {
+            let models = shared.models();
+            if !models.is_empty() {
+                return models;
+            }
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         if self.tx.send(EngineCommand::ListModels { reply_tx }).is_err() {
             return Vec::new();
@@ -242,6 +312,10 @@ impl EngineBackend for ChannelBackend {
         self.tx.send(EngineCommand::CountTokens { request, reply_tx }).map_err(|_| gone())?;
         reply_rx.recv_timeout(self.reply_timeout).map_err(|_| gone())?
     }
+
+    fn prompt_tokens(&self, req_id: u64) -> Option<usize> {
+        self.shared.as_ref().and_then(|shared| shared.prompt_tokens(req_id))
+    }
 }
 
 pub struct HttpServer {
@@ -253,12 +327,6 @@ pub struct HttpServer {
 
 impl HttpServer {
     pub fn start(config: ServerConfig, backend: Arc<dyn EngineBackend>) -> Result<Self> {
-        if config.max_connections == 0 {
-            return Err(TandemError::invalid_input(
-                "HttpServer::start",
-                "max_connections must be >= 1",
-            ));
-        }
         let addresses = served_addresses(&config)?;
         let listener = TcpListener::bind(&addresses[..]).map_err(|err| {
             TandemError::invalid_input(
@@ -266,6 +334,20 @@ impl HttpServer {
                 format!("failed to bind '{}': {err}", config.bind_addr),
             )
         })?;
+        Self::start_with_listener(config, listener, backend)
+    }
+
+    pub fn start_with_listener(
+        config: ServerConfig,
+        listener: TcpListener,
+        backend: Arc<dyn EngineBackend>,
+    ) -> Result<Self> {
+        if config.max_connections == 0 {
+            return Err(TandemError::invalid_input(
+                "HttpServer::start",
+                "max_connections must be >= 1",
+            ));
+        }
         let local_addr = listener.local_addr().map_err(|err| {
             TandemError::invalid_input(
                 "HttpServer::start",
@@ -418,10 +500,31 @@ fn handle_client(
     match read_http_request(&stream, config) {
         Ok(request) => answer(&mut stream, &request, config, backend, shutdown),
         Err(refusal) => {
-            let _ = write_error(&mut stream, refusal.status, INVALID, refusal.code, &refusal.message);
+            let _ = write_wire_error(&mut stream, &refusal);
             drain_and_close(&mut stream);
         }
     }
+}
+
+fn write_wire_error(writer: &mut TcpStream, refusal: &super::wire::Refusal) -> std::io::Result<()> {
+    let (status, phrase) = refusal.status;
+    let is_messages = refusal.path.starts_with("/v1/messages");
+    if is_messages && matches!(status, 401 | 403 | 408 | 413 | 431) {
+        let kind = match status {
+            401 => "authentication_error",
+            403 => "permission_error",
+            413 => "request_too_large",
+            _ => "invalid_request_error",
+        };
+        let body = format!(
+            r#"{{"type":"error","error":{{"type":"{kind}","message":"{}"}}}}"#,
+            json_escape(&refusal.message)
+        );
+        let challenge = [("WWW-Authenticate", "Bearer")];
+        let headers: &[(&str, &str)] = if status == 401 { &challenge } else { &[] };
+        return write_json_response(writer, status, phrase, headers, &body);
+    }
+    write_error(writer, refusal.status, INVALID, refusal.code, &refusal.message)
 }
 
 fn answer(
@@ -457,7 +560,7 @@ fn answer(
 
 fn health_body(snap: &HealthSnapshot) -> String {
     format!(
-        r#"{{"status":"{}","active":{},"queued":{},"kv_utilization_pct":{:.2},"prefix_hit_rate_pct":{:.2},"active_kv_blocks":{},"prefill_rows":{},"decode_rows":{},"forward_us":{},"step_us":{},"peak_batch_seqs":{},"preemptions":{},"slowdown":{:.2}}}"#,
+        r#"{{"status":"{}","active":{},"queued":{},"kv_utilization_pct":{:.2},"prefix_hit_rate_pct":{:.2},"active_kv_blocks":{},"prefill_rows":{},"decode_rows":{},"forward_us":{},"step_us":{},"peak_batch_seqs":{},"preemptions":{},"slowdown":{:.2},"drafted_rows":{},"accepted_rows":{},"failed_drafts":{},"grammar_waits":{},"prompt_restored_blocks":{},"prompt_saved_blocks":{},"prompt_refused_files":{},"prompt_files_of_other_settings":{},"prompt_failed_writes":{},"prompt_failed_deletes":{}}}"#,
         json_escape(&snap.status),
         snap.active,
         snap.queued,
@@ -470,7 +573,17 @@ fn health_body(snap: &HealthSnapshot) -> String {
         snap.step_us,
         snap.peak_batch_seqs,
         snap.preemptions,
-        snap.slowdown
+        snap.slowdown,
+        snap.drafted_rows,
+        snap.accepted_rows,
+        snap.failed_drafts,
+        snap.grammar_waits,
+        snap.prompt_restored_blocks,
+        snap.prompt_saved_blocks,
+        snap.prompt_refused_files,
+        snap.prompt_files_of_other_settings,
+        snap.prompt_failed_writes,
+        snap.prompt_failed_deletes
     )
 }
 
@@ -665,8 +778,10 @@ mod tests {
         let mut first = [0u8; 16];
         client.read_exact(&mut first).unwrap();
 
-        let mut program = std::process::Command::new("ping")
-            .args(["-n", "5", "127.0.0.1"])
+        let (waiting, args): (&str, &[&str]) =
+            if cfg!(windows) { ("ping", &["-n", "5", "127.0.0.1"]) } else { ("sleep", &["4"]) };
+        let mut program = std::process::Command::new(waiting)
+            .args(args)
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();

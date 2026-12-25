@@ -121,8 +121,8 @@ impl Output {
 
     fn finish(&mut self) -> Vec<Delta> {
         if self.stop.is_some() && !self.held.is_empty() {
+            self.dropped += self.held.iter().filter(|delta| matches!(delta, Delta::CallStart { .. })).count();
             self.held.clear();
-            self.dropped = 1;
         }
         let mut out = std::mem::take(&mut self.held);
         out.extend(self.parser.as_mut().map_or_else(Vec::new, OutputParser::finish));
@@ -242,36 +242,67 @@ impl Failure {
 impl Reply<'_> {
     pub fn stream<F: Format>(mut self, mut format: F) {
         let mut headers_sent = false;
-        let mut send = |writer: &mut TcpStream, output: &Output, format: &mut F, body: &str| -> std::io::Result<()> {
-            if !headers_sent {
+        let mut buf = String::with_capacity(512);
+        let ensure_started = |headers_sent: &mut bool,
+                              writer: &mut TcpStream,
+                              output: &Output,
+                              format: &mut F,
+                              buf: &mut String|
+         -> std::io::Result<()> {
+            if !*headers_sent {
                 write_sse_headers(writer, &output.headers())?;
-                headers_sent = true;
-                writer.write_all(format.start().as_bytes())?;
+                *headers_sent = true;
+                buf.push_str(&format.start());
             }
-            writer.write_all(body.as_bytes())?;
-            writer.flush()
+            Ok(())
+        };
+        let flush_buf = |writer: &mut TcpStream, buf: &mut String| -> std::io::Result<()> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let res = writer.write_all(buf.as_bytes()).and_then(|()| writer.flush());
+            buf.clear();
+            res
         };
         let ended = self.follow(|reply, event| match event {
             Some(piece) => {
                 let deltas = reply.output.push(piece);
-                let body: String = deltas.iter().map(|delta| format.delta(delta)).collect();
-                body.is_empty() || send(reply.writer, &reply.output, &mut format, &body).is_ok()
+                if deltas.is_empty() {
+                    return true;
+                }
+                buf.clear();
+                if ensure_started(&mut headers_sent, reply.writer, &reply.output, &mut format, &mut buf).is_err() {
+                    return false;
+                }
+                for delta in &deltas {
+                    buf.push_str(&format.delta(delta));
+                }
+                flush_buf(reply.writer, &mut buf).is_ok()
             }
             None => {
-                let body = format.alive();
-                send(reply.writer, &reply.output, &mut format, &body).is_ok()
+                buf.clear();
+                if ensure_started(&mut headers_sent, reply.writer, &reply.output, &mut format, &mut buf).is_err() {
+                    return false;
+                }
+                buf.push_str(&format.alive());
+                flush_buf(reply.writer, &mut buf).is_ok()
             }
         });
         match ended {
             Ended::Gone => {}
             Ended::Done { finish_reason, prompt_tokens, completion_tokens } => {
-                let mut body: String = self.output.finish().iter().map(|delta| format.delta(delta)).collect();
-                let finish_reason = self.output.finish_reason(finish_reason);
-                if let Some(text) = &self.output.stop {
-                    format.stopped(text);
+                buf.clear();
+                if ensure_started(&mut headers_sent, self.writer, &self.output, &mut format, &mut buf).is_ok() {
+                    for delta in self.output.finish() {
+                        buf.push_str(&format.delta(&delta));
+                    }
+                    let finish_reason = self.output.finish_reason(finish_reason);
+                    if let Some(text) = &self.output.stop {
+                        format.stopped(text);
+                    }
+                    buf.push_str(&format.finish(finish_reason, prompt_tokens, completion_tokens));
+                    let _ = flush_buf(self.writer, &mut buf);
                 }
-                body.push_str(&format.finish(finish_reason, prompt_tokens, completion_tokens));
-                let _ = send(self.writer, &self.output, &mut format, &body);
             }
             Ended::Failed(failure) => {
                 let _ = match headers_sent {
@@ -315,7 +346,6 @@ impl Reply<'_> {
     fn follow(&mut self, mut on_text: impl FnMut(&mut Self, Option<Piece>) -> bool) -> Ended {
         let mut last_probe = Instant::now();
         let mut last_text = Instant::now();
-        let mut has_text = false;
         loop {
             let is_probe_due = last_probe.elapsed() >= Duration::from_millis(PEER_PROBE_MS);
             if self.shutdown.load(Ordering::Acquire) || (is_probe_due && peer_is_gone(self.writer)) {
@@ -328,7 +358,6 @@ impl Reply<'_> {
             let is_heard = match self.handle.events.recv_timeout(Duration::from_millis(SSE_RECV_POLL_MS)) {
                 Ok(StreamEvent::Token { text, is_marker, .. }) => {
                     last_text = Instant::now();
-                    has_text = true;
                     on_text(self, Some(Piece { text, is_marker }))
                 }
                 Ok(StreamEvent::Stopped { text }) => {
@@ -347,7 +376,7 @@ impl Reply<'_> {
                     return Ended::Failed(Failure::internal("engine stream closed unexpectedly".to_string()));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let is_quiet = has_text && last_text.elapsed() >= Duration::from_millis(SSE_KEEPALIVE_MS);
+                    let is_quiet = last_text.elapsed() >= Duration::from_millis(SSE_KEEPALIVE_MS);
                     if is_quiet {
                         last_text = Instant::now();
                     }

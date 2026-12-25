@@ -6,8 +6,10 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
 use tandem::json::parse_json;
+use tandem::kv_cache::KV_BLOCK_SIZE;
 use tandem::model::KvDType;
 use tandem::model::dflash::{DraftFile, DraftModel};
+use tandem::prefix_store::{KvBlockIo, SegmentWindow};
 use tandem::scheduler::{AdmissionConfig, BatcherConfig, ContinuousBatcher};
 use tandem::server::chat::ChatOptions;
 use tandem::server::engine_loop::{LoopConfig, ServeLoop};
@@ -28,6 +30,7 @@ const REPEATS: usize = 25;
 const NEAR_TIE_LOGIT_GAP: f32 = 0.25;
 const WHOLE_CARD: usize = 8 << 30;
 const SMALL_REMAINDER: usize = 64 << 20;
+const DRAFTER_BLOCK_BYTES: usize = 5 * 2 * KV_BLOCK_SIZE * 8 * 128 * 2;
 
 fn model_path(name: &str) -> Option<PathBuf> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models").join(name);
@@ -467,23 +470,33 @@ fn best_token(logits: &[f32]) -> u32 {
 
 fn draft_every_round(engine: &mut InferenceEngine, prompt: &[u32], max_tokens: usize, keep: usize) -> (Vec<u32>, Tally) {
     let size = engine.draft_block_size().expect("a drafter");
-    let mut history = prompt.to_vec();
-    let mut tally = Tally::default();
     engine.kv_mut().allocate_sequence(1, prompt.len() + max_tokens + size).expect("kv");
     engine.prefill(1, prompt, 0).expect("prefill");
+    draft_after_reading(engine, 1, prompt, max_tokens, keep)
+}
+
+fn draft_after_reading(
+    engine: &mut InferenceEngine,
+    seq: u64,
+    prompt: &[u32],
+    max_tokens: usize,
+    keep: usize,
+) -> (Vec<u32>, Tally) {
+    let mut history = prompt.to_vec();
+    let mut tally = Tally::default();
     history.push(best_token(engine.logits(0)));
     while history.len() - prompt.len() < max_tokens && !engine.tokenizer().is_stop_token(history[history.len() - 1]) {
         let base = history.len() - 1;
         let started = Instant::now();
         let draft = match keep {
             0 => Vec::new(),
-            keep => engine.draft_block(1, history[base], base).expect("draft").tokens[..keep].to_vec(),
+            keep => engine.draft_block(seq, history[base], base).expect("draft").tokens[..keep].to_vec(),
         };
         tally.draft_ms.push(started.elapsed().as_secs_f64() * 1000.0);
         let rows: Vec<BatchRow> = std::iter::once(&history[base])
             .chain(&draft)
             .enumerate()
-            .map(|(i, &token)| BatchRow { seq: 1, token, pos: base + i, output: RowOutput::GreedyToken })
+            .map(|(i, &token)| BatchRow { seq, token, pos: base + i, output: RowOutput::GreedyToken })
             .collect();
         let started = Instant::now();
         engine.forward_rows(&rows).expect("verify");
@@ -498,8 +511,81 @@ fn draft_every_round(engine: &mut InferenceEngine, prompt: &[u32], max_tokens: u
             tally.accepted += 1;
         }
     }
-    engine.kv_mut().release_sequence(1);
+    engine.kv_mut().release_sequence(seq);
     (history.split_off(prompt.len()), tally)
+}
+
+struct SavedBlocks {
+    blocks: usize,
+    payload: Vec<u8>,
+}
+
+impl SavedBlocks {
+    fn window(&self) -> SegmentWindow {
+        SegmentWindow { segment_blocks: self.blocks, first: 0 }
+    }
+
+    fn of(engine: &mut InferenceEngine, seq: u64, blocks: usize) -> Self {
+        let mut saved = Self { blocks, payload: vec![0; blocks * engine.block_bytes()] };
+        let source = engine.kv().block_table(seq).expect("a sequence")[..blocks].to_vec();
+        engine.copy_out(saved.window(), &source, &mut saved.payload).expect("copy out");
+        saved
+    }
+
+    fn restore(&self, engine: &mut InferenceEngine, seq: u64, tokens: usize) {
+        let target = engine.kv_mut().allocate_sequence(seq, tokens).expect("kv");
+        engine.copy_in(self.window(), &target[..self.blocks], &self.payload).expect("copy in");
+    }
+}
+
+#[test]
+fn a_restored_cache_drafts_exactly_like_the_one_it_was_saved_from() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut engine) = load_pair_with(CONTEXT_TOKENS, KvDType::Q8_0) else { return };
+    let (new_tokens, keep) = (160, 7);
+    for (name, user) in tasks() {
+        let prompt = chat_tokens(&engine, &user);
+        let room = prompt.len() + new_tokens + engine.draft_block_size().expect("a drafter");
+        engine.kv_mut().allocate_sequence(1, room).expect("kv");
+        engine.prefill(1, &prompt, 0).expect("prefill");
+        let token = best_token(engine.logits(0));
+        let mut all = SavedBlocks::of(&mut engine, 1, prompt.len().div_ceil(KV_BLOCK_SIZE));
+        let whole = SavedBlocks::of(&mut engine, 1, prompt.len() / KV_BLOCK_SIZE);
+        let expected = engine.draft_block(1, token, prompt.len()).expect("draft");
+
+        all.restore(&mut engine, 2, room);
+        assert_eq!(engine.draft_block(2, token, prompt.len()).expect("draft"), expected, "{name}");
+        engine.kv_mut().release_sequence(2);
+
+        let of_drafter = all.payload.len() - all.blocks * DRAFTER_BLOCK_BYTES;
+        all.payload[of_drafter..].fill(0);
+        all.restore(&mut engine, 2, room);
+        assert_ne!(engine.draft_block(2, token, prompt.len()).expect("draft"), expected, "{name} without its cache");
+        engine.kv_mut().release_sequence(2);
+
+        engine.prefill(1, &prompt[prompt.len() - 1..], prompt.len() - 1).expect("logits");
+        let (fresh, fresh_tally) = draft_after_reading(&mut engine, 1, &prompt, new_tokens, keep);
+        engine.kv_mut().allocate_sequence(3, room).expect("kv");
+        SavedBlocks { blocks: whole.blocks, payload: vec![0; whole.payload.len()] }.restore(&mut engine, 2, room);
+        engine.kv_mut().release_sequence(2);
+        whole.restore(&mut engine, 2, room);
+        let unread = (whole.blocks * KV_BLOCK_SIZE).min(prompt.len() - 1);
+        engine.prefill(2, &prompt[unread..], unread).expect("prefill");
+        let (restored, restored_tally) = draft_after_reading(&mut engine, 2, &prompt, new_tokens, keep);
+        engine.kv_mut().release_sequence(3);
+        println!(
+            "{name:8} prompt {:4} kept per round {:.3} fresh, {:.3} restored",
+            prompt.len(),
+            fresh_tally.accepted as f64 / fresh_tally.rounds as f64,
+            restored_tally.accepted as f64 / restored_tally.rounds as f64
+        );
+        assert_eq!(restored, fresh, "{name}");
+        assert_eq!(
+            (restored_tally.rounds, restored_tally.accepted),
+            (fresh_tally.rounds, fresh_tally.accepted),
+            "{name}"
+        );
+    }
 }
 
 #[test]

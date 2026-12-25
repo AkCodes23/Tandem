@@ -8,9 +8,7 @@ use crate::cuda::driver::{
 use crate::cuda::{CudaContext, CudaStream, DeviceBuffer, DevicePtr};
 use crate::error::{Result, TandemError};
 use crate::memory::budget::VramBudget;
-use crate::tensor::{DType, Device, TensorView};
-
-pub const GPU_ALIGNMENT_BYTES: usize = 256;
+use crate::tensor::{DType, Device, GPU_ALIGNMENT_BYTES, TensorView};
 
 const CU_ACCESS_PROPERTY_NORMAL: i32 = 0;
 const CU_ACCESS_PROPERTY_PERSISTING: i32 = 2;
@@ -390,6 +388,16 @@ impl VramArena {
     ) -> Result<()> {
         let dst_addr =
             self.validated_device_addr(ctx, byte_offset, src.len(), "copy_from_host_async_at")?;
+        if stream.context_handle() != self.context_handle {
+            return Err(TandemError::invalid_input(
+                "copy_from_host_async_at",
+                format!(
+                    "CUDA stream context {:p} does not match arena context {:p}",
+                    stream.context_handle(),
+                    self.context_handle
+                ),
+            ));
+        }
         if src.is_empty() {
             return Ok(());
         }

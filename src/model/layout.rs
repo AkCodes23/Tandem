@@ -51,7 +51,7 @@ pub(super) struct LayoutRequest<'a> {
     pub layer_byte_sizes: &'a [usize],
     pub shared_gpu_bytes: usize,
     pub movable_table: Option<MovableTable>,
-    pub costs_of: &'a dyn Fn(usize) -> Result<BlockCosts>,
+    pub costs_of: &'a dyn Fn(usize, KvDType) -> Result<BlockCosts>,
     pub context_blocks: usize,
     pub budget: &'a VramBudget,
     pub host_budget: &'a HostRamBudget,
@@ -71,7 +71,7 @@ impl LayoutRequest<'_> {
         self.refuse_a_split_beside_a_drafter()?;
         let layout = self.choose(kv_dtype).ok().filter(|layout| !layout.split_plan.is_hybrid());
         let Some(layout) = layout else { return Err(self.too_big_beside_a_drafter(kv_dtype)?) };
-        let without_drafter = |blocks| Ok(BlockCosts { drafter_bytes: 0, ..(self.costs_of)(blocks)? });
+        let without_drafter = |blocks, kv_dtype| Ok(BlockCosts { drafter_bytes: 0, ..(self.costs_of)(blocks, kv_dtype)? });
         let alone = LayoutRequest { costs_of: &without_drafter, ..*self };
         let narrowed_by_drafter = layout.kv_dtype == KvDType::Q8_0
             && alone.choose_full(kv_dtype).is_ok_and(|alone| alone.kv_dtype == KvDType::F16);
@@ -94,7 +94,7 @@ impl LayoutRequest<'_> {
         let can_narrow = self.config.head_dim.is_multiple_of(Q8_HEAD_DIM_MULTIPLE);
         let smallest = kv_dtype.unwrap_or(if can_narrow { KvDType::Q8_0 } else { KvDType::F16 });
         let table = self.movable_table.filter(|table| self.host_budget.admit_weights(table.host_bytes).is_ok());
-        let BlockCosts { scratch_bytes, drafter_bytes } = (self.costs_of)(self.context_blocks)?;
+        let BlockCosts { scratch_bytes, drafter_bytes } = (self.costs_of)(self.context_blocks, smallest)?;
         let shared_bytes = self.shared_gpu_bytes - table.map_or(0, |table| table.gpu_bytes);
         let kv_bytes = self.kv_planes(smallest)?.mapped_bytes(self.context_blocks);
         let model_bytes = kv_bytes
@@ -165,7 +165,7 @@ impl LayoutRequest<'_> {
 
     fn plan(&self, kv_dtype: KvDType, table_place: TablePlace, kv_blocks: usize) -> Result<Layout> {
         let moved = self.table_in_main_memory(table_place)?;
-        let BlockCosts { scratch_bytes, drafter_bytes } = (self.costs_of)(kv_blocks)?;
+        let BlockCosts { scratch_bytes, drafter_bytes } = (self.costs_of)(kv_blocks, kv_dtype)?;
         let kv_planes = self.kv_planes(kv_dtype)?;
         let (kv_bytes_per_gpu_layer, rounding_bytes) = self.kv_bytes_per_layer(kv_planes, kv_blocks);
         let split = |shared_bytes: usize| {
@@ -188,7 +188,10 @@ impl LayoutRequest<'_> {
             align_up(kv_blocks * CpuKvCache::block_byte_len(self.config), GPU_ALIGNMENT_BYTES)?;
         let streaming = StreamSlots::required_bytes(slot_weight_bytes, slot_plane_bytes)
             .filter(|_| whole_plan.is_hybrid())
-            .and_then(|bytes| Some((split(shared_bytes.checked_add(bytes)?).ok()?, bytes)));
+            .and_then(|bytes| {
+                let with_slots = split(shared_bytes.checked_add(bytes)?).ok()?;
+                (with_slots.gpu_layers == whole_plan.gpu_layers).then_some((with_slots, bytes))
+            });
         let (split_plan, stream_bytes) = streaming.unwrap_or((whole_plan, 0));
         self.admit_host_memory(&split_plan, kv_blocks, moved.host_bytes)?;
         Ok(Layout {
@@ -314,7 +317,7 @@ mod tests {
                 available_pagefile_bytes: 12 * gib,
             };
             let host_budget = HostRamBudget::compute(ram, MIN_FREE_HOST_RAM_FLOOR_BYTES, 0, 0).expect("RAM budget");
-            let costs_of = |blocks| {
+            let costs_of = |blocks, _kv_dtype| {
                 Ok(BlockCosts { scratch_bytes: SCRATCH_MIB * MIB, drafter_bytes: drafter_bytes(self.drafter_mib, blocks) })
             };
             let request = LayoutRequest {
@@ -545,5 +548,28 @@ mod tests {
         let refused = |given: Given| given.choose().expect_err("must not fit").to_string();
         assert!(refused(Given { full_context: true, ..given }).contains("draft model 300 MiB"));
         assert!(refused(Given { usable_mib: 850, ..given }).contains("only 850 MiB"));
+    }
+
+    #[test]
+    fn stream_slots_never_demote_a_gpu_layer_to_cpu() {
+        let slot_weight = LAYER_MIB * MIB;
+        let slot_plane = align_up(BLOCKS * CpuKvCache::block_byte_len(&config()), GPU_ALIGNMENT_BYTES).unwrap();
+        let slot_bytes = StreamSlots::required_bytes(slot_weight, slot_plane).expect("slot bytes");
+        let per_layer_total = LAYER_MIB * MIB + WIDE_KV_MIB * MIB / LAYERS;
+        // Budget barely fits 2 GPU layers without stream slots; adding slots would demote to 1.
+        let tight_usable_mib = SHARED_MIB + 2 * (per_layer_total / MIB);
+        let tight = Given { usable_mib: tight_usable_mib, kv_dtype: Some(KvDType::F16), ..ROOMY }
+            .choose()
+            .expect("tight split");
+        assert_eq!(tight.split_plan.gpu_layers, 2);
+        assert_eq!(tight.stream_bytes, 0, "must not demote a GPU layer to fit StreamSlots");
+
+        // When budget has room for StreamSlots on top of 2 GPU layers (capped at 2), slots are enabled.
+        let roomy_split_mib = (SHARED_MIB * MIB + 2 * per_layer_total + slot_bytes).div_ceil(MIB);
+        let roomy = Given { usable_mib: roomy_split_mib, kv_dtype: Some(KvDType::F16), gpu_layers: Some(2), ..ROOMY }
+            .choose()
+            .expect("roomy split");
+        assert_eq!(roomy.split_plan.gpu_layers, 2);
+        assert_eq!(roomy.stream_bytes, slot_bytes);
     }
 }

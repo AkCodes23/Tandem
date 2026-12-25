@@ -11,6 +11,7 @@ use crate::prefix_store::transfer::KvBlockIo;
 
 const SAMPLES: u64 = 4096;
 const SAMPLE_BYTES: u64 = 4096;
+pub const KV_LAYOUT_ABI_VERSION: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFingerprint {
@@ -41,34 +42,58 @@ impl ModelFingerprint {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelFingerprints {
+    pub model: ModelFingerprint,
+    pub drafter: Option<ModelFingerprint>,
+}
+
+impl ModelFingerprints {
+    pub fn of(model: &Path, drafter: Option<&Path>) -> Result<Self> {
+        let drafter = drafter.map(ModelFingerprint::of).transpose()?;
+        Ok(Self { model: ModelFingerprint::of(model)?, drafter })
+    }
+}
+
 pub fn fingerprint_around<T>(
-    path: &Path,
+    model: &Path,
+    drafter: Option<&Path>,
     load: impl FnOnce() -> Result<T>,
-) -> Result<(T, Option<ModelFingerprint>)> {
-    let before = ModelFingerprint::of(path).ok();
+) -> Result<(T, Option<ModelFingerprints>)> {
+    let before = ModelFingerprints::of(model, drafter).ok();
     let loaded = load()?;
-    let after = ModelFingerprint::of(path).ok();
+    let after = ModelFingerprints::of(model, drafter).ok();
     Ok((loaded, after.filter(|_| before == after)))
 }
 
-fn program_fingerprint(path: &Path) -> Result<u64> {
-    let program = std::fs::read(path).map_err(|err| io_error("ReadFile", path, 0, &err))?;
-    Ok(Checksum::of(&program))
-}
-
-pub fn store_key(model: ModelFingerprint, engine: &InferenceEngine) -> Result<StoreKey> {
-    let program = std::env::current_exe().map_err(|err| io_error("GetModuleFileName", Path::new(""), 0, &err))?;
+pub fn store_key(files: ModelFingerprints, engine: &InferenceEngine) -> Result<StoreKey> {
     let config = engine.config();
-    Ok(StoreKey {
-        model_bytes: model.bytes,
-        model_modified: model.modified,
-        model_content: model.content,
-        program: program_fingerprint(&program)?,
+    let cache = StoreKey {
+        program: KV_LAYOUT_ABI_VERSION,
         kv_dtype: engine.kv().config().dtype as u64,
         layers: config.num_layers as u64,
         gpu_layers: engine.gpu_layer_count() as u64,
         kv_values_per_token: (config.num_kv_heads * config.head_dim) as u64,
         block_bytes: engine.block_bytes() as u64,
+        ..StoreKey::default()
+    };
+    key_of_files(files, engine.draft_block_size().is_some(), cache)
+}
+
+fn key_of_files(files: ModelFingerprints, has_drafter: bool, cache: StoreKey) -> Result<StoreKey> {
+    let ModelFingerprints { model, drafter } = files;
+    if drafter.is_some() != has_drafter {
+        return Err(TandemError::invalid_input("store_key", "the draft model and its file do not belong together"));
+    }
+    let drafter = drafter.unwrap_or(ModelFingerprint { bytes: 0, modified: 0, content: 0 });
+    Ok(StoreKey {
+        model_bytes: model.bytes,
+        model_modified: model.modified,
+        model_content: model.content,
+        drafter_bytes: drafter.bytes,
+        drafter_modified: drafter.modified,
+        drafter_content: drafter.content,
+        ..cache
     })
 }
 
@@ -86,8 +111,8 @@ mod tests {
             Ok(7)
         };
 
-        let steady = fingerprint_around(&path, || Ok(7)).expect("steady");
-        let swapped = fingerprint_around(&path, swap).expect("swapped");
+        let steady = fingerprint_around(&path, None, || Ok(7)).expect("steady");
+        let swapped = fingerprint_around(&path, None, swap).expect("swapped");
 
         assert_eq!(steady.0, 7);
         assert!(steady.1.is_some());
@@ -96,31 +121,74 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_model_file_still_loads_and_has_no_fingerprint() {
-        let missing = std::env::temp_dir().join(format!("tandem_missing_{}", std::process::id()));
+    fn a_draft_model_that_changes_during_the_load_leaves_no_fingerprint_either() {
+        let named = |name: &str| std::env::temp_dir().join(format!("tandem_{name}_{}", std::process::id()));
+        let (model, drafter) = (named("beside_model"), named("beside_drafter"));
+        std::fs::write(&model, vec![1u8; 50_000]).expect("write");
+        std::fs::write(&drafter, vec![1u8; 50_000]).expect("write");
+        let around = |load: &dyn Fn() -> Result<u8>| fingerprint_around(&model, Some(&drafter), load).expect("load").1;
 
-        assert_eq!(fingerprint_around(&missing, || Ok(7)).expect("loaded"), (7, None));
-        assert!(fingerprint_around(&missing, || Err::<u8, _>(TandemError::invalid_input("load", "broken"))).is_err());
+        let expected = ModelFingerprints::of(&model, Some(&drafter)).expect("fingerprints");
+        let swap = || {
+            std::fs::write(&drafter, vec![2u8; 50_000]).expect("swap");
+            Ok(7)
+        };
+
+        assert_eq!(around(&|| Ok(7)), Some(expected));
+        assert_eq!(around(&swap), None);
+        assert_ne!(ModelFingerprints::of(&model, Some(&drafter)).expect("fingerprints"), expected);
+        for path in [model, drafter] {
+            std::fs::remove_file(path).expect("clean up");
+        }
     }
 
     #[test]
-    fn a_change_anywhere_in_the_program_gives_it_another_fingerprint() {
-        let path = std::env::temp_dir().join(format!("tandem_program_{}", std::process::id()));
-        let program: Vec<u8> = (0..300_001u32).map(|i| (i % 253) as u8).collect();
-        let fingerprint = |program: &[u8]| {
-            std::fs::write(&path, program).expect("write");
-            program_fingerprint(&path).expect("fingerprint")
+    fn every_part_of_both_fingerprints_reaches_the_key() {
+        let print = |bytes, modified, content| ModelFingerprint { bytes, modified, content };
+        let changes = [print(9, 2, 3), print(1, 9, 3), print(1, 2, 9)];
+        let same = print(1, 2, 3);
+        let cache = StoreKey { block_bytes: 7, ..StoreKey::default() };
+        let key = |model, drafter| {
+            key_of_files(ModelFingerprints { model, drafter }, drafter.is_some(), cache).expect("key")
         };
-        let first = fingerprint(&program);
 
-        assert_eq!(fingerprint(&program), first);
-        for changed in [0, 7_001, 150_000, 300_000] {
-            let mut other = program.clone();
-            other[changed] ^= 1;
-            assert_ne!(fingerprint(&other), first, "byte {changed}");
+        let of_drafters = changes.map(|other| key(same, Some(other)));
+        let of_models = changes.map(|other| key(other, Some(same)));
+        let keys = [key(same, None), key(same, Some(same))].into_iter().chain(of_drafters).chain(of_models);
+        let digests: std::collections::HashSet<u64> = keys.map(|key| key.digest()).collect();
+
+        assert_eq!(digests.len(), 8);
+        assert_eq!(key(same, Some(same)).block_bytes, 7);
+    }
+
+    #[test]
+    fn a_draft_model_without_its_file_or_a_file_without_its_draft_model_gives_no_key() {
+        let print = ModelFingerprint { bytes: 1, modified: 2, content: 3 };
+        for drafter in [None, Some(print)] {
+            let files = ModelFingerprints { model: print, drafter };
+            let key = |has_drafter| key_of_files(files, has_drafter, StoreKey::default());
+
+            assert!(key(drafter.is_some()).is_ok());
+            assert!(key(drafter.is_none()).is_err());
         }
-        std::fs::remove_file(&path).expect("clean up");
-        assert!(program_fingerprint(&path).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_model_file_still_loads_and_has_no_fingerprint() {
+        let missing = std::env::temp_dir().join(format!("tandem_missing_{}", std::process::id()));
+
+        assert_eq!(fingerprint_around(&missing, None, || Ok(7)).expect("loaded"), (7, None));
+        assert!(fingerprint_around(&missing, None, || Err::<u8, _>(TandemError::invalid_input("load", "broken"))).is_err());
+    }
+
+    #[test]
+    fn kv_layout_abi_version_is_nonzero_and_stable() {
+        assert_ne!(KV_LAYOUT_ABI_VERSION, 0);
+        let print = ModelFingerprint { bytes: 1, modified: 2, content: 3 };
+        let files = ModelFingerprints { model: print, drafter: None };
+        let cache = StoreKey { program: KV_LAYOUT_ABI_VERSION, ..StoreKey::default() };
+        let key = key_of_files(files, false, cache).expect("key");
+        assert_eq!(key.program, KV_LAYOUT_ABI_VERSION);
     }
 
     #[test]

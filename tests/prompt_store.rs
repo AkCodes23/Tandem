@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tandem::model::KvDType;
 use tandem::model::dflash::{DraftFile, DraftModel};
 use tandem::prefix_store::{
-    KvBlockIo, ModelFingerprint, Opened, PromptKeeper, SegmentWindow, StoreOptions, store_key,
+    KvBlockIo, ModelFingerprints, Opened, PromptKeeper, SegmentWindow, StoreOptions, store_key,
 };
 use tandem::scheduler::{AdmissionConfig, BatcherConfig, ContinuousBatcher};
 use tandem::server::chat::ChatOptions;
@@ -65,8 +65,8 @@ struct Host {
 impl Host {
     fn start(dir: &Path, setup: Setup) -> Self {
         let (ctx, engine) = engine_for(setup);
-        let model = ModelFingerprint::of(Path::new(setup.model)).expect("model fingerprint");
-        let key = store_key(model, &engine).expect("program fingerprint");
+        let files = ModelFingerprints::of(Path::new(setup.model), setup.draft_model.map(Path::new));
+        let key = store_key(files.expect("model fingerprints"), &engine).expect("program fingerprint");
         let options = StoreOptions { dir: dir.to_path_buf(), limit_bytes: setup.limit_bytes };
         let keeper = match PromptKeeper::open(&ctx, &options, key).expect("open the store") {
             Opened::Ready(keeper) => keeper,
@@ -364,10 +364,10 @@ fn a_restore_does_not_hold_up_or_change_a_request_that_is_already_answering() {
 }
 
 #[test]
-fn saved_prompts_stay_on_disk_while_a_draft_model_is_loaded() {
+fn a_restored_prompt_keeps_its_answer_and_its_drafts() {
     let _card = CARD.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     let folder = Folder::new("drafter");
-    let prompt = story("foundry", 40);
+    let prompt = story("foundry", 90);
     let expected = {
         let mut host = Host::start(&folder.0, WITH_DRAFTER);
         let answers = [host.ask(&prompt, 64).tokens, host.ask(&prompt, 64).tokens];
@@ -377,11 +377,14 @@ fn saved_prompts_stay_on_disk_while_a_draft_model_is_loaded() {
     assert!(!folder.files().is_empty());
 
     let mut host = Host::start(&folder.0, WITH_DRAFTER);
-    let answers = [host.ask(&prompt, 64).tokens, host.ask(&prompt, 64).tokens];
+    let from_disk = host.ask(&prompt, 64).tokens;
+    let read_rows = host.serve.counters().prefill_rows;
+    let answers = [from_disk, host.ask(&prompt, 64).tokens];
 
-    assert_eq!(host.restored(), 0);
+    assert!(host.restored() >= 100, "restored only {} blocks", host.restored());
+    assert!(read_rows <= 32, "read {read_rows} prompt tokens again");
     assert_eq!(answers, expected);
-    assert!(host.serve.counters().accepted_rows > 0, "the draft model helps with a prompt that is on disk");
+    assert!(host.serve.counters().accepted_rows > 0, "the draft model helps with a restored prompt");
     assert_eq!((host.serve.counters().failed_drafts, host.refused()), (0, 0));
 }
 
@@ -389,25 +392,35 @@ fn saved_prompts_stay_on_disk_while_a_draft_model_is_loaded() {
 fn kv_blocks_survive_a_copy_to_other_blocks_bit_for_bit() {
     let _card = share_card();
     for setup in [PLAIN, Setup { kv_dtype: KvDType::Q8_0, ..PLAIN }, Setup { gpu_layers: Some(12), ..PLAIN }] {
-        let (_ctx, mut engine) = engine_for(setup);
-        let block_bytes = engine.block_bytes();
-        let mut random = common::Rng::new(0x51AB);
-        let payload: Vec<u8> = (0..6 * block_bytes).map(|_| random.next_u8()).collect();
-        let source = [9u32, 10, 11, 3, 40, 2].map(BlockId);
-        let window = |segment_blocks, first| SegmentWindow { segment_blocks, first };
-
-        engine.copy_in(window(6, 0), &source, &payload).expect("copy in");
-        let mut whole = vec![0u8; payload.len()];
-        engine.copy_out(window(6, 0), &source, &mut whole).expect("copy out");
-        assert!(whole == payload);
-
-        engine.copy_in(window(6, 2), &[20, 21].map(BlockId), &payload).expect("copy two blocks");
-        let mut pair = vec![0u8; 2 * block_bytes];
-        engine.copy_out(window(2, 0), &[20, 21].map(BlockId), &mut pair).expect("copy out");
-        let mut expected = vec![0u8; 2 * block_bytes];
-        engine.copy_out(window(2, 0), &source[2..4], &mut expected).expect("copy out");
-        assert!(pair == expected);
-        assert!(engine.copy_in(window(6, 0), &[BlockId(u32::MAX)], &payload).is_err());
-        assert!(engine.copy_out(window(6, 0), &source, &mut whole[1..]).is_err());
+        check_copies(setup);
     }
+}
+
+#[test]
+fn blocks_shared_with_a_draft_model_survive_a_copy_bit_for_bit() {
+    let _card = CARD.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    check_copies(WITH_DRAFTER);
+}
+
+fn check_copies(setup: Setup) {
+    let (_ctx, mut engine) = engine_for(setup);
+    let block_bytes = engine.block_bytes();
+    let mut random = common::Rng::new(0x51AB);
+    let payload: Vec<u8> = (0..6 * block_bytes).map(|_| random.next_u8()).collect();
+    let source = [9u32, 10, 11, 3, 40, 2].map(BlockId);
+    let window = |segment_blocks, first| SegmentWindow { segment_blocks, first };
+
+    engine.copy_in(window(6, 0), &source, &payload).expect("copy in");
+    let mut whole = vec![0u8; payload.len()];
+    engine.copy_out(window(6, 0), &source, &mut whole).expect("copy out");
+    assert!(whole == payload);
+
+    engine.copy_in(window(6, 2), &[20, 21].map(BlockId), &payload).expect("copy two blocks");
+    let mut pair = vec![0u8; 2 * block_bytes];
+    engine.copy_out(window(2, 0), &[20, 21].map(BlockId), &mut pair).expect("copy out");
+    let mut expected = vec![0u8; 2 * block_bytes];
+    engine.copy_out(window(2, 0), &source[2..4], &mut expected).expect("copy out");
+    assert!(pair == expected);
+    assert!(engine.copy_in(window(6, 0), &[BlockId(u32::MAX)], &payload).is_err());
+    assert!(engine.copy_out(window(6, 0), &source, &mut whole[1..]).is_err());
 }

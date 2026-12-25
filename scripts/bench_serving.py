@@ -21,10 +21,15 @@ import concurrent.futures
 import http.client
 import json
 import math
+import shutil
+import statistics
+import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from typing import Callable
 
 # A request ends in exactly one of these statuses.
 STATUS_COMPLETED = "completed"
@@ -46,6 +51,7 @@ ALL_STATUSES = (
     STATUS_TRUNCATED,
     STATUS_SOCKET_ERROR,
     STATUS_STREAM_ERROR,
+    STATUS_DEADLINE,
 )
 
 # Cancellations and 429 rejections are expected outcomes, not errors.
@@ -60,6 +66,177 @@ ERROR_STATUSES = (
 
 JSON_LINE_PREFIX = "BENCH_JSON "
 PERCENTILE_METHOD = "nearest-rank"
+GPU_CLOCK_SAMPLE_INTERVAL_MS = 250
+GPU_CLOCK_SLOW_RATIO = 0.85
+GPU_CLOCK_MAX_SLOW_PCT = 2.0
+NVIDIA_SMI_QUERY = "clocks.gr,clocks.mem,power.draw,pstate"
+
+
+@dataclass(frozen=True)
+class GpuClockSample:
+    """One nvidia-smi GPU telemetry sample."""
+
+    graphics_mhz: float
+    mem_mhz: float
+    power_w: float
+    pstate: str
+
+
+def parse_nvidia_smi_line(line: str) -> GpuClockSample | None:
+    """Parse one CSV line from nvidia-smi into a GpuClockSample, or None if invalid."""
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 4:
+        return None
+    try:
+        graphics_mhz = float(parts[0])
+        mem_mhz = float(parts[1])
+        power_w = float(parts[2])
+    except ValueError:
+        return None
+    if not (math.isfinite(graphics_mhz) and math.isfinite(mem_mhz) and math.isfinite(power_w)):
+        return None
+    pstate = parts[3] or "unknown"
+    return GpuClockSample(
+        graphics_mhz=graphics_mhz,
+        mem_mhz=mem_mhz,
+        power_w=power_w,
+        pstate=pstate,
+    )
+
+
+def _stats_block(values: list[float]) -> dict:
+    return {
+        "min": round(min(values), 3),
+        "median": round(statistics.median(values), 3),
+        "max": round(max(values), 3),
+    }
+
+
+def summarize_gpu_clock_samples(
+    samples: list[GpuClockSample],
+    *,
+    interval_ms: int = GPU_CLOCK_SAMPLE_INTERVAL_MS,
+    min_mem_mhz: float | None = None,
+    unavailable_reason: str | None = None,
+) -> dict:
+    """Aggregate GPU clock samples and gate clock validity (slow_sample_pct <= 2.0)."""
+    if not samples:
+        return {
+            "available": False,
+            "sample_count": 0,
+            "interval_ms": interval_ms,
+            "reason": unavailable_reason or "no samples collected",
+            "graphics_mhz": None,
+            "mem_mhz": None,
+            "power_w": None,
+            "pstates": [],
+            "slow_sample_pct": None,
+            "clock_valid": None,
+        }
+
+    graphics = [s.graphics_mhz for s in samples]
+    mem = [s.mem_mhz for s in samples]
+    power = [s.power_w for s in samples]
+    pstates = sorted({s.pstate for s in samples})
+
+    ref_mem = min_mem_mhz if min_mem_mhz is not None else max(mem) * GPU_CLOCK_SLOW_RATIO
+    slow_count = sum(1 for m in mem if m < ref_mem)
+    slow_sample_pct = (slow_count / len(samples)) * 100.0
+
+    return {
+        "available": True,
+        "sample_count": len(samples),
+        "interval_ms": interval_ms,
+        "graphics_mhz": _stats_block(graphics),
+        "mem_mhz": _stats_block(mem),
+        "power_w": _stats_block(power),
+        "pstates": pstates,
+        "slow_sample_pct": round(slow_sample_pct, 2),
+        "clock_valid": slow_sample_pct <= GPU_CLOCK_MAX_SLOW_PCT,
+    }
+
+
+def query_nvidia_smi(nvidia_smi_path: str) -> GpuClockSample | None:
+    """Query nvidia-smi once; return None on error or unparseable output."""
+    try:
+        proc = subprocess.run(
+            [
+                nvidia_smi_path,
+                f"--query-gpu={NVIDIA_SMI_QUERY}",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    first_line = proc.stdout.strip().splitlines()[0]
+    return parse_nvidia_smi_line(first_line)
+
+
+class GpuClockSampler:
+    """Background 250 ms nvidia-smi sampler that never fails the benchmark."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        interval_ms: int = GPU_CLOCK_SAMPLE_INTERVAL_MS,
+        min_mem_mhz: float | None = None,
+        which_fn: Callable[[str], str | None] = shutil.which,
+        poll_fn: Callable[[str], GpuClockSample | None] = query_nvidia_smi,
+    ) -> None:
+        self._enabled = enabled
+        self._interval_ms = max(50, interval_ms)
+        self._min_mem_mhz = min_mem_mhz
+        self._which_fn = which_fn
+        self._poll_fn = poll_fn
+        self._samples: list[GpuClockSample] = []
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._unavailable_reason: str | None = None
+        self._nvidia_smi_path: str | None = None
+
+    def start(self) -> None:
+        if not self._enabled:
+            self._unavailable_reason = "disabled"
+            return
+        path = self._which_fn("nvidia-smi")
+        if not path:
+            self._unavailable_reason = "nvidia-smi not found"
+            return
+        self._nvidia_smi_path = path
+        self._thread = threading.Thread(target=self._run, name="gpu-clock-sampler", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        assert self._nvidia_smi_path is not None
+        interval_s = self._interval_ms / 1000.0
+        while not self._stop_event.is_set():
+            sample = self._poll_fn(self._nvidia_smi_path)
+            if sample is not None:
+                with self._lock:
+                    self._samples.append(sample)
+            self._stop_event.wait(interval_s)
+
+    def stop(self) -> dict:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        with self._lock:
+            samples = list(self._samples)
+        return summarize_gpu_clock_samples(
+            samples,
+            interval_ms=self._interval_ms,
+            min_mem_mhz=self._min_mem_mhz,
+            unavailable_reason=self._unavailable_reason,
+        )
 
 
 def build_shared_system_prompt(approx_tokens: int = 512) -> str:
@@ -304,7 +481,12 @@ def ascii_safe(text: str) -> str:
     return text.encode("ascii", errors="replace").decode("ascii")
 
 
-def build_summary(args: argparse.Namespace, outcomes: list[ClientOutcome], elapsed_s: float) -> dict:
+def build_summary(
+    args: argparse.Namespace,
+    outcomes: list[ClientOutcome],
+    elapsed_s: float,
+    gpu_clocks: dict | None = None,
+) -> dict:
     counts = collections.Counter(o.status for o in outcomes)
     done = [o for o in outcomes if o.status == STATUS_COMPLETED]
     decode_tokens = sum(o.tokens for o in done)
@@ -315,7 +497,7 @@ def build_summary(args: argparse.Namespace, outcomes: list[ClientOutcome], elaps
         for o in outcomes
         if o.status in ERROR_STATUSES
     ]
-    return {
+    summary = {
         "url": args.url,
         "clients": args.clients,
         "cancel_clients": args.cancel_clients,
@@ -335,6 +517,12 @@ def build_summary(args: argparse.Namespace, outcomes: list[ClientOutcome], elaps
         "itl_ms": percentile_block(itls),
         "sample_errors": errors[:5],
     }
+    if gpu_clocks is not None:
+        summary["gpu_clocks"] = gpu_clocks
+    return summary
+
+
+summarize_results = build_summary
 
 
 def print_human(summary: dict) -> None:
@@ -356,7 +544,27 @@ def print_human(summary: dict) -> None:
     print_latency("TTFT (ms)", summary["ttft_ms"])
     print_latency("ITL (ms)", summary["itl_ms"])
     print("")
+    if "gpu_clocks" in summary:
+        print_gpu_clocks(summary["gpu_clocks"])
+        print("")
     print_errors(summary)
+
+
+def print_gpu_clocks(clocks: dict) -> None:
+    print("-- GPU clocks (nvidia-smi) --")
+    if not clocks.get("available"):
+        print(f"unavailable         {clocks.get('reason', 'unknown')}")
+        return
+    g = clocks["graphics_mhz"]
+    m = clocks["mem_mhz"]
+    p = clocks["power_w"]
+    print(f"samples             {clocks['sample_count']} (interval {clocks['interval_ms']} ms)")
+    print(f"graphics (MHz)      {g['min']} / {g['median']} / {g['max']}")
+    print(f"memory (MHz)        {m['min']} / {m['median']} / {m['max']}")
+    print(f"power (W)           {p['min']} / {p['median']} / {p['max']}")
+    print(f"pstates             {', '.join(clocks['pstates'])}")
+    print(f"slow samples        {clocks['slow_sample_pct']}%")
+    print(f"clock_valid         {clocks['clock_valid']} (<= {GPU_CLOCK_MAX_SLOW_PCT}%)")
 
 
 def print_latency(label: str, block: dict) -> None:
@@ -425,6 +633,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-tokens", type=int, default=64, help="max_tokens per normal request")
     parser.add_argument("--cancel-after", type=int, default=8, help="Tokens before mid-stream cancel")
     parser.add_argument("--timeout", type=float, default=60.0, help="Socket timeout in seconds")
+    parser.add_argument(
+        "--no-gpu-clocks",
+        action="store_true",
+        help="Disable background 250 ms nvidia-smi GPU clock sampling",
+    )
+    parser.add_argument(
+        "--min-mem-mhz",
+        type=float,
+        default=None,
+        help="Optional memory clock floor (MHz) below which a sample counts as slow",
+    )
     parser.add_argument("--quiet", action="store_true", help="Print only the BENCH_JSON line")
     return parser.parse_args()
 
@@ -464,8 +683,17 @@ def main() -> int:
         print("no requests configured; use --clients or --overload-clients", file=sys.stderr)
         return 2
 
-    outcomes, elapsed_s = run_jobs(jobs, host, port, path, use_tls, args.timeout)
-    summary = build_summary(args, outcomes, elapsed_s)
+    sampler = GpuClockSampler(
+        enabled=not args.no_gpu_clocks,
+        interval_ms=GPU_CLOCK_SAMPLE_INTERVAL_MS,
+        min_mem_mhz=args.min_mem_mhz,
+    )
+    sampler.start()
+    try:
+        outcomes, elapsed_s = run_jobs(jobs, host, port, path, use_tls, args.timeout)
+    finally:
+        gpu_clocks = sampler.stop()
+    summary = build_summary(args, outcomes, elapsed_s, gpu_clocks=gpu_clocks)
     if not args.quiet:
         print_human(summary)
     print(JSON_LINE_PREFIX + json.dumps(summary, separators=(",", ":")))

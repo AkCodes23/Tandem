@@ -2,6 +2,37 @@
 
 TANDEM is in development. Until 1.0, any version may change options and file formats.
 
+## v0.2.1
+
+Released on 25 December 2026. The [release notes](docs/releases/0.2.1.md) list the changes, verification, and clock-gated benchmark results.
+
+### Faster
+
+- **Shared drafter passes.** `src/speculative/together.rs` runs one drafter pass for up to four users, and two shared passes for five to eight users. A user with a nearly sure copy from the chat keeps that copy.
+- **Prompt-chunk draft room.** `src/scheduler/batcher/draft_room.rs` reserves draft rows inside the prompt chunk, at most half of it, so drafts do not expand a pass beyond its normal size.
+- **Dynamic CPU row claiming.** `src/cpu/thread_pool.rs` replaces static row partitions with atomic chunk claiming and replaces unbounded caller spin waiting with a short spin followed by a condvar wait.
+- **Register-cached RMSNorm.** `kernels/fused_ops.cu` caches rows and preloads weights before barriers for `cols <= 4096` with identical FP32 reduction order.
+- **Multi-SM parallel greedy argmax.** `kernels/ops.cu` and `src/ops/gpu.rs` split large-vocabulary greedy token selection (`rows <= 32`, `cols >= 16,384`) across SMs using a fixed 8 KiB partials buffer.
+- **Smaller gated FFN scratch.** `src/model/scratch.rs` and `src/model/mod.rs` reclaim `22.90 MiB` arena VRAM on Qwen3-8B plus DFlash2 and `35.20 MiB` on Qwen2.5-3B with a runtime bounds guard before unfused `multiply_stack`.
+- **Coalesced SSE streaming.** `src/server/response.rs` combines `format.start()` with the first streamed delta and reuses one connection buffer.
+
+### New
+
+- **Drafter KV persistence.** `prefix_store` saves and restores draft model KV state alongside the main model and reports saved prompt files that cannot be used or restored.
+- **Benchmark GPU clock sampling.** `scripts/bench_serving.py` samples `nvidia-smi` every 250 ms when present, reports `clock_valid` based on a 2.0% slow-sample threshold, and includes `gpu_clocks` in `BENCH_JSON`.
+- **Linux CI workflow.** `.github/workflows/ci.yml` runs non-GPU unit tests, non-GPU integration tests, `scripts/test_bench_serving.py`, and version checks on Ubuntu.
+
+### Fixed
+
+- **Cut tool call recovery.** TANDEM now passes unfinished tool call arguments from chat history as a JSON string and treats empty arguments as an empty object instead of failing later turns with HTTP 400.
+- **4-user draft logits sizing.** `src/model/mod.rs` now sizes `draft_logits_bytes` for all `4` DFlash2 users instead of `1`.
+- **Kernel and memory safety.** Propagates NaN/Inf across CUDA kernels, makes Q4_K rounding explicit, rolls back partial-OOM KV allocations, enforces Windows pagefile commit limits, and reports per-context CUDA failures.
+- **Grammar and server hardening.** Supports `oneOf` JSON schemas, escapes `additionalProperties` keys, keeps deferred-grammar prefix commits safe, adds 32 MiB HTTP body limits and chunked transfer handling, and tracks counters lock-free in `/health`.
+- **Serving benchmark error reporting.** `scripts/bench_serving.py` includes `deadline_expired` in `ALL_STATUSES` so `print_errors` does not raise `KeyError`.
+- **Test skip guard.** `tests/serve_e2e_gpu.rs` skips cleanly when `TANDEM_SKIP_MISSING_MODELS=1` and the model file is absent.
+- **Release packager checks.** `scripts/package_release.ps1` reads the version from `Cargo.toml`, checks that `README.md`, `docs/README.md`, and `CHANGELOG.md` match, and rejects dirty trees unless `-AllowDirty` is set.
+- **Dead-code warnings.** Removed unused `NgramSpeculator::continued` and `CpuPass::max_rows` for a zero-warning release build.
+
 ## v0.2.0
 
 Released on 24 December 2026. The [release notes](docs/releases/0.2.0.md) have the results and explain the changes.

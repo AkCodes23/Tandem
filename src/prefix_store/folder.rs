@@ -42,7 +42,9 @@ impl StoreFolder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prefix_store::fakes::{Folder, ReadOnly};
+    use crate::prefix_store::fakes::Folder;
+    #[cfg(windows)]
+    use crate::prefix_store::fakes::ReadOnly;
 
     fn is_ready(dir: &Path) -> bool {
         matches!(StoreFolder::claim(dir).expect("claim"), Opened::Ready(_))
@@ -61,6 +63,7 @@ mod tests {
         assert!(is_ready(&folder.0));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_read_only_folder_turns_the_store_off_instead_of_failing() {
         let folder = Folder::new("claim_read_only");
@@ -71,6 +74,17 @@ mod tests {
         assert!(is_ready(&folder.0));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_path_that_cannot_hold_a_folder_turns_the_store_off_instead_of_failing() {
+        let folder = Folder::new("claim_file");
+        let file = folder.0.join("not_a_folder");
+        std::fs::write(&file, b"x").expect("write");
+
+        assert!(!is_ready(&file));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn a_missing_drive_turns_the_store_off_instead_of_failing() {
         let roots = ('D'..='Z').map(|letter| format!("{letter}:\\"));

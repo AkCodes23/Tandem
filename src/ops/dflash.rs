@@ -20,9 +20,9 @@ pub struct DraftRows {
     pub positions: DevicePtr,
     pub seq_lens: DevicePtr,
     pub row_table: DevicePtr,
-    pub tile: DevicePtr,
-    pub anchor: DevicePtr,
-    pub count: u32,
+    pub tiles: DevicePtr,
+    pub choices: DevicePtr,
+    pub block: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -40,19 +40,23 @@ pub struct BlockConv {
     pub cols: u32,
     pub taps: u32,
     pub group: u32,
+    pub block: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct SelectorWalk {
-    pub tokens: DevicePtr,
+    pub choices: DevicePtr,
     pub values: DevicePtr,
     pub previous: DevicePtr,
     pub next: DevicePtr,
     pub gate: DevicePtr,
-    pub out_tokens: DevicePtr,
-    pub out_chances: DevicePtr,
-    pub steps: u32,
+    pub out: DevicePtr,
+    pub block: u32,
     pub rank: u32,
+}
+
+pub const fn choices_per_user(block: usize) -> usize {
+    1 + (block - 1) * SELECTOR_TOP_K
 }
 
 pub struct DflashOps {
@@ -69,8 +73,8 @@ fn all_non_null(context: &'static str, pointers: &[(&'static str, DevicePtr)]) -
     pointers.iter().try_for_each(|&(name, ptr)| ensure_non_null(context, name, ptr))
 }
 
-fn one_block(threads: u32) -> LaunchConfig {
-    LaunchConfig { grid: [1, 1, 1], block: [threads, 1, 1], shared_mem_bytes: 0 }
+fn blocks(grid: [u32; 2], threads: u32) -> LaunchConfig {
+    LaunchConfig { grid: [grid[0], grid[1], 1], block: [threads, 1, 1], shared_mem_bytes: 0 }
 }
 
 impl DflashOps {
@@ -87,44 +91,45 @@ impl DflashOps {
         })
     }
 
-    pub fn begin(&self, stream: &CudaStream, request: DevicePtr, rows: &DraftRows) -> Result<()> {
+    pub fn begin(&self, stream: &CudaStream, requests: DevicePtr, rows: &DraftRows, users: u32) -> Result<()> {
         const CONTEXT: &str = "DflashOps::begin";
         all_non_null(
             CONTEXT,
             &[
-                ("request", request),
+                ("requests", requests),
                 ("token_ids", rows.token_ids),
                 ("positions", rows.positions),
                 ("seq_lens", rows.seq_lens),
                 ("row_table", rows.row_table),
-                ("tile", rows.tile),
-                ("anchor", rows.anchor),
+                ("tiles", rows.tiles),
+                ("choices", rows.choices),
             ],
         )?;
-        if rows.count == 0 || rows.count > BEGIN_THREADS {
+        ensure_positive_u32(CONTEXT, "users", users)?;
+        if rows.block == 0 || rows.block > BEGIN_THREADS {
             return Err(TandemError::invalid_input(
                 CONTEXT,
-                format!("{} draft rows, expected 1 to {BEGIN_THREADS}", rows.count),
+                format!("{} draft rows per user, expected 1 to {BEGIN_THREADS}", rows.block),
             ));
         }
         let mut pointers = [
-            request, rows.token_ids, rows.positions, rows.seq_lens, rows.row_table, rows.tile, rows.anchor,
+            requests, rows.token_ids, rows.positions, rows.seq_lens, rows.row_table, rows.tiles, rows.choices,
         ]
         .map(DevicePtr::as_raw);
-        let mut count = rows.count;
-        let [request, tokens, positions, lens, table, tile, anchor] = &mut pointers;
+        let mut block = rows.block;
+        let [requests, tokens, positions, lens, table, tiles, choices] = &mut pointers;
         let mut params: [*mut c_void; 8] = [
-            ptr_arg(request),
+            ptr_arg(requests),
             ptr_arg(tokens),
             ptr_arg(positions),
             ptr_arg(lens),
             ptr_arg(table),
-            ptr_arg(tile),
-            ptr_arg(anchor),
-            ptr_arg(&mut count),
+            ptr_arg(tiles),
+            ptr_arg(choices),
+            ptr_arg(&mut block),
         ];
         // SAFETY: Parameter order and types match dflash_begin in kernels/dflash.cu.
-        unsafe { self.begin.launch(stream, one_block(BEGIN_THREADS), &mut params) }
+        unsafe { self.begin.launch(stream, blocks([users, 1], BEGIN_THREADS), &mut params) }
     }
 
     pub fn capture(
@@ -176,59 +181,60 @@ impl DflashOps {
         &self,
         stream: &CudaStream,
         logits: DevicePtr,
-        tokens: DevicePtr,
+        choices: DevicePtr,
         values: DevicePtr,
-        rows: u32,
+        [block, users]: [u32; 2],
         vocab: u32,
     ) -> Result<()> {
         const CONTEXT: &str = "DflashOps::candidates";
-        all_non_null(CONTEXT, &[("logits", logits), ("tokens", tokens), ("values", values)])?;
-        ensure_positive_u32(CONTEXT, "rows", rows)?;
+        all_non_null(CONTEXT, &[("logits", logits), ("choices", choices), ("values", values)])?;
+        let steps = block.saturating_sub(1);
+        ensure_positive_u32(CONTEXT, "steps", steps)?;
+        ensure_positive_u32(CONTEXT, "users", users)?;
         ensure_positive_u32(CONTEXT, "vocab", vocab)?;
-        let (mut logits, mut tokens, mut values) = (logits.as_raw(), tokens.as_raw(), values.as_raw());
-        let (mut row_arg, mut vocab) = (rows, vocab);
+        let (mut logits, mut choices, mut values) = (logits.as_raw(), choices.as_raw(), values.as_raw());
+        let (mut block, mut vocab) = (block, vocab);
         let mut params: [*mut c_void; 5] = [
             ptr_arg(&mut logits),
-            ptr_arg(&mut tokens),
+            ptr_arg(&mut choices),
             ptr_arg(&mut values),
-            ptr_arg(&mut row_arg),
+            ptr_arg(&mut block),
             ptr_arg(&mut vocab),
         ];
-        let cfg = LaunchConfig { grid: [rows, 1, 1], ..one_block(CANDIDATE_THREADS) };
+        let cfg = blocks([steps, users], CANDIDATE_THREADS);
         // SAFETY: Parameter order and types match dflash_candidates in kernels/dflash.cu.
         unsafe { self.candidates.launch(stream, cfg, &mut params) }
     }
 
-    pub fn walk(&self, stream: &CudaStream, walk: &SelectorWalk) -> Result<()> {
+    pub fn walk(&self, stream: &CudaStream, walk: &SelectorWalk, users: u32) -> Result<()> {
         const CONTEXT: &str = "DflashOps::walk";
         let named = [
-            ("tokens", walk.tokens),
+            ("choices", walk.choices),
             ("values", walk.values),
             ("previous", walk.previous),
             ("next", walk.next),
             ("gate", walk.gate),
-            ("out_tokens", walk.out_tokens),
-            ("out_chances", walk.out_chances),
+            ("out", walk.out),
         ];
         all_non_null(CONTEXT, &named)?;
-        ensure_positive_u32(CONTEXT, "steps", walk.steps)?;
+        ensure_positive_u32(CONTEXT, "steps", walk.block.saturating_sub(1))?;
         ensure_positive_u32(CONTEXT, "rank", walk.rank)?;
+        ensure_positive_u32(CONTEXT, "users", users)?;
         let mut pointers = named.map(|(_, ptr)| ptr.as_raw());
-        let (mut steps, mut rank) = (walk.steps, walk.rank);
-        let [tokens, values, previous, next, gate, out_tokens, out_chances] = &mut pointers;
-        let mut params: [*mut c_void; 9] = [
-            ptr_arg(tokens),
+        let (mut block, mut rank) = (walk.block, walk.rank);
+        let [choices, values, previous, next, gate, out] = &mut pointers;
+        let mut params: [*mut c_void; 8] = [
+            ptr_arg(choices),
             ptr_arg(values),
             ptr_arg(previous),
             ptr_arg(next),
             ptr_arg(gate),
-            ptr_arg(out_tokens),
-            ptr_arg(out_chances),
-            ptr_arg(&mut steps),
+            ptr_arg(out),
+            ptr_arg(&mut block),
             ptr_arg(&mut rank),
         ];
         // SAFETY: Parameter order and types match dflash_walk in kernels/dflash.cu.
-        unsafe { self.walk.launch(stream, one_block(WALK_THREADS), &mut params) }
+        unsafe { self.walk.launch(stream, blocks([users, 1], WALK_THREADS), &mut params) }
     }
 }
 
@@ -242,6 +248,7 @@ fn launch_conv(
 ) -> Result<()> {
     let named = [("hidden", conv.hidden), ("dynamic", conv.dynamic), ("base", conv.base), ("out", out)];
     all_non_null(context, &named)?;
+    ensure_positive_u32(context, "block", conv.block)?;
     if conv.taps == 0 || conv.group == 0 || conv.cols % conv.group != 0 || conv.cols % ACT_UNIT_VALUES != 0 {
         return Err(TandemError::invalid_input(
             context,
@@ -250,8 +257,9 @@ fn launch_conv(
     }
     let mut pointers = named.map(|(_, ptr)| ptr.as_raw());
     let (mut rows, mut cols, mut taps, mut group) = (conv.rows, conv.cols, conv.taps, conv.group);
+    let mut block = conv.block;
     let [hidden, dynamic, base, out] = &mut pointers;
-    let mut params: [*mut c_void; 8] = [
+    let mut params: [*mut c_void; 9] = [
         ptr_arg(hidden),
         ptr_arg(dynamic),
         ptr_arg(base),
@@ -260,6 +268,7 @@ fn launch_conv(
         ptr_arg(&mut cols),
         ptr_arg(&mut taps),
         ptr_arg(&mut group),
+        ptr_arg(&mut block),
     ];
     // SAFETY: Parameter order and types match both dflash_conv kernels in kernels/dflash.cu.
     unsafe { kernel.launch(stream, cfg, &mut params) }

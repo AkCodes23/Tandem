@@ -7,6 +7,7 @@ use crate::error::{Result, TandemError};
 use crate::kv_cache::{BlockId, BlockState, KV_BLOCK_SIZE, PagedKvManager};
 use crate::scheduler::admission::{AdmissionConfig, AdmissionController, AdmissionDecision, QueueLoad};
 
+mod draft_room;
 mod share;
 mod shared_read;
 
@@ -1220,5 +1221,18 @@ mod tests {
 
         assert_eq!((batcher.active_count(), batcher.queued_count()), (1, 1));
         assert_eq!(kv.cached_blocks(), 5);
+    }
+
+    #[test]
+    fn a_large_waiting_request_keeps_fifo_order_against_smaller_arrivals() {
+        let mut kv = kv_mgr(8);
+        let mut batcher = ContinuousBatcher::new(BatcherConfig::default()).unwrap();
+        let big = batcher.submit(shared_prompt(80), 4, None, &kv).unwrap();
+        let small = batcher.submit((2000..2016).collect(), 4, None, &kv).unwrap();
+        kv.allocate_sequence(99, 64).unwrap();
+        let plan = batcher.step_plan(&mut kv);
+        assert!(plan.prefill.is_empty());
+        assert_eq!(batcher.queued_count(), 2);
+        assert!(batcher.request(big).is_some() && batcher.request(small).is_some());
     }
 }

@@ -37,18 +37,8 @@ TANDEM_DEVICE_INLINE unsigned long long fused_kv_slot_base(
             * static_cast<unsigned long long>(head_dim));
 }
 
-template <bool ADD>
-TANDEM_DEVICE_INLINE float fused_inverse_rms(float* row_x, const float* row_residual, unsigned int cols, float eps) {
+TANDEM_DEVICE_INLINE float fused_reduce_inv_rms(float sum_sq, unsigned int cols, float eps) {
     __shared__ float warp_sums[32];
-    float sum_sq = 0.0f;
-    for (unsigned int c = threadIdx.x; c < cols; c += blockDim.x) {
-        float v = row_x[c];
-        if (ADD) {
-            v += row_residual[c];
-            row_x[c] = v;
-        }
-        sum_sq += v * v;
-    }
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int warp = threadIdx.x >> 5u;
     sum_sq = fused_warp_reduce_sum(sum_sq);
@@ -67,6 +57,20 @@ TANDEM_DEVICE_INLINE float fused_inverse_rms(float* row_x, const float* row_resi
 }
 
 template <bool ADD>
+TANDEM_DEVICE_INLINE float fused_inverse_rms(float* row_x, const float* row_residual, unsigned int cols, float eps) {
+    float sum_sq = 0.0f;
+    for (unsigned int c = threadIdx.x; c < cols; c += blockDim.x) {
+        float v = row_x[c];
+        if (ADD) {
+            v += row_residual[c];
+            row_x[c] = v;
+        }
+        sum_sq += v * v;
+    }
+    return fused_reduce_inv_rms(sum_sq, cols, eps);
+}
+
+template <bool ADD>
 TANDEM_DEVICE_INLINE void fused_rmsnorm_to_acts(
     float* x, const float* residual, const float* weight, void* out, unsigned int rows, unsigned int cols, float eps
 ) {
@@ -76,12 +80,46 @@ TANDEM_DEVICE_INLINE void fused_rmsnorm_to_acts(
     }
     const unsigned long long offset = static_cast<unsigned long long>(row) * cols;
     float* row_x = x + offset;
-    const float inv_rms = fused_inverse_rms<ADD>(row_x, ADD ? residual + offset : nullptr, cols, eps);
     const unsigned int blocks = tandem_act_units(cols) * 4u;
-    for (unsigned int b = threadIdx.x >> 5u; b < blocks; b += blockDim.x >> 5u) {
-        const unsigned int col = (b << 5u) + (threadIdx.x & 31u);
-        const float value = col < cols ? row_x[col] * inv_rms * weight[col] : 0.0f;
-        tandem_store_act_block(out, value, row, b, cols);
+    const unsigned int warps = blockDim.x >> 5u;
+    if (blocks <= 4u * warps) {
+        float vals[4];
+        float weights[4];
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (unsigned int k = 0u; k < 4u; ++k) {
+            const unsigned int col = threadIdx.x + k * blockDim.x;
+            if (col < cols) {
+                float v = row_x[col];
+                weights[k] = weight[col];
+                if (ADD) {
+                    v += residual[offset + col];
+                    row_x[col] = v;
+                }
+                vals[k] = v;
+                sum_sq += v * v;
+            } else {
+                vals[k] = 0.0f;
+                weights[k] = 0.0f;
+            }
+        }
+        const float inv_rms = fused_reduce_inv_rms(sum_sq, cols, eps);
+        #pragma unroll
+        for (unsigned int k = 0u; k < 4u; ++k) {
+            const unsigned int b = (threadIdx.x >> 5u) + k * warps;
+            if (b < blocks) {
+                const unsigned int col = threadIdx.x + k * blockDim.x;
+                const float value = col < cols ? vals[k] * inv_rms * weights[k] : 0.0f;
+                tandem_store_act_block(out, value, row, b, cols);
+            }
+        }
+    } else {
+        const float inv_rms = fused_inverse_rms<ADD>(row_x, ADD ? residual + offset : nullptr, cols, eps);
+        for (unsigned int b = threadIdx.x >> 5u; b < blocks; b += warps) {
+            const unsigned int col = (b << 5u) + (threadIdx.x & 31u);
+            const float value = col < cols ? row_x[col] * inv_rms * weight[col] : 0.0f;
+            tandem_store_act_block(out, value, row, b, cols);
+        }
     }
 }
 
@@ -100,9 +138,34 @@ extern "C" __global__ void fused_add_rmsnorm_f32(
     }
     const unsigned long long offset = static_cast<unsigned long long>(row) * cols;
     float* row_x = x + offset;
-    const float inv_rms = fused_inverse_rms<true>(row_x, residual + offset, cols, eps);
-    for (unsigned int c = threadIdx.x; c < cols; c += blockDim.x) {
-        out[offset + c] = row_x[c] * inv_rms * weight[c];
+    if (cols <= 4u * blockDim.x) {
+        float vals[4];
+        float weights[4];
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (unsigned int k = 0u; k < 4u; ++k) {
+            const unsigned int c = threadIdx.x + k * blockDim.x;
+            if (c < cols) {
+                float v = row_x[c] + residual[offset + c];
+                row_x[c] = v;
+                vals[k] = v;
+                weights[k] = weight[c];
+                sum_sq += v * v;
+            }
+        }
+        const float inv_rms = fused_reduce_inv_rms(sum_sq, cols, eps);
+        #pragma unroll
+        for (unsigned int k = 0u; k < 4u; ++k) {
+            const unsigned int c = threadIdx.x + k * blockDim.x;
+            if (c < cols) {
+                out[offset + c] = vals[k] * inv_rms * weights[k];
+            }
+        }
+    } else {
+        const float inv_rms = fused_inverse_rms<true>(row_x, residual + offset, cols, eps);
+        for (unsigned int c = threadIdx.x; c < cols; c += blockDim.x) {
+            out[offset + c] = row_x[c] * inv_rms * weight[c];
+        }
     }
 }
 

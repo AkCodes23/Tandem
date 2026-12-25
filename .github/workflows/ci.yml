@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-linux:
+    name: Build, CPU tests, script tests, version sync
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      TANDEM_SKIP_MISSING_MODELS: "1"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+
+      - name: Check version consistency
+        shell: bash
+        run: |
+          version=$(python3 -c '
+          import re, pathlib
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", text)
+          assert m, "version not found in Cargo.toml"
+          print(m.group(1))
+          ')
+          echo "Cargo.toml version: $version"
+          for doc in README.md docs/README.md CHANGELOG.md; do
+            if ! grep -Fq "$version" "$doc"; then
+              echo "::error file=$doc::Missing version $version from Cargo.toml"
+              exit 1
+            fi
+          done
+
+      - name: Run non-GPU library unit tests
+        run: |
+          cargo test --lib -- \
+            --skip cuda::address_range:: \
+            --skip cuda::graph::tests::graph_runner_capture_state_update_and_1000_replays_zero_extra_allocs \
+            --skip cuda::tests::device_not_found_for_out_of_range_ordinal \
+            --skip cuda::tests::invalid_kernel_function_lookup_returns_cuda_driver_error \
+            --skip cuda::tests::device_buffer_rejects_zero_alloc_and_length_mismatch \
+            --skip cuda::tests::excessive_vram_allocation_maps_to_out_of_vram \
+            --skip cuda::tests::smoke_kernel_matches_cpu_on_aligned_and_non_aligned_counts \
+            --skip cuda::tests::async_roundtrip_on_non_blocking_stream_preserves_bytes \
+            --skip cuda::tests::child_handles_outlive_parent_wrapper_drops_safely \
+            --skip cuda::tests::pinned_host_buffer_and_captured_graph_roundtrip_safely \
+            --skip cuda::tests::lifecycle_100_cycles_and_10_context_cycles_recover_exact_vram \
+            --skip grammar::tests::real_vocabulary:: \
+            --skip memory::budget::tests::vram_budget_live_query_matches_gpu_bounds \
+            --skip memory::growing_kv::tests::memory_is_mapped_when_a_block_is_first_held_and_addresses_stay \
+            --skip memory::growing_kv::tests::the_first_blocks_are_ready_at_once \
+            --skip memory::growing_kv::tests::a_growth_step_that_fails_half_way_keeps_the_old_size_and_can_be_repeated \
+            --skip memory::pinned_pool::tests::pool_rejects_over_cap_before_cuda_alloc_and_stages_chunks \
+            --skip memory::pinned_pool::tests::pinned_slots_are_lent_once_and_can_be_filled_on_another_thread \
+            --skip memory::vram_arena::tests::arena_enforces_single_alloc_256b_alignment_bump_reset_and_oom \
+            --skip memory::vram_arena::tests::arena_rejects_requests_exceeding_vram_budget \
+            --skip memory::vram_arena::tests::arena_host_copy_roundtrip_and_opt_in_l2_window_work \
+            --skip model::upload::
+
+      - name: Run non-GPU integration tests
+        run: |
+          cargo test \
+            --test serve_loop \
+            --test serving_stress \
+            --test server_api \
+            --test agent_endpoints \
+            --test kv_truncate \
+            --test cpu_batched_gemm \
+            --test cpu_quantize
+
+      - name: Run bench_serving.py unit tests
+        run: python3 scripts/test_bench_serving.py

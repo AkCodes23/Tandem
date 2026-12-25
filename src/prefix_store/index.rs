@@ -14,6 +14,7 @@ use crate::scheduler::hash_prefix_chain;
 const FILE_PREFIX: &str = "tandem-";
 const ENTRY_SUFFIX: &str = ".kv";
 const TEMP_SUFFIX: &str = ".tmp";
+const CONTEXT: &str = "prefix_store::index";
 const ROOT_PARENT: u64 = 0;
 const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
 const MAX_UNUSED_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -117,6 +118,9 @@ pub struct SegmentIndex {
     total_bytes: u64,
     entries: HashMap<PathBuf, Entry>,
     by_start: HashMap<(usize, u64), Vec<PathBuf>>,
+    refused: Vec<(PathBuf, TandemError)>,
+    of_other_settings: usize,
+    unreadable: Vec<(PathBuf, TandemError)>,
 }
 
 impl SegmentIndex {
@@ -128,6 +132,9 @@ impl SegmentIndex {
             total_bytes: 0,
             entries: HashMap::new(),
             by_start: HashMap::new(),
+            refused: Vec::new(),
+            of_other_settings: 0,
+            unreadable: Vec::new(),
         };
         let listing = fs::read_dir(dir).map_err(|err| io_error("FindFirstFile", dir, 0, &err))?;
         for item in listing.flatten() {
@@ -165,21 +172,50 @@ impl SegmentIndex {
     }
 
     fn admit_found(&mut self, path: PathBuf, name: &str, bytes: u64, used: SystemTime) {
-        let ours = name.starts_with(&self.name_start());
-        let found = ours.then(|| read_header(&path));
-        let is_unreadable = matches!(&found, Some(Err(err)) if is_unreadable(err));
-        let header = found.and_then(Result::ok).filter(|header| header.key == self.key);
-        if ours && header.is_none() && !is_unreadable {
-            if fs::remove_file(&path).is_err() {
-                self.add(path, Entry { bytes, used, stored: None });
-            }
+        let mut entry = Entry { bytes, used, stored: None };
+        if !name.starts_with(&self.name_start()) {
+            self.of_other_settings += 1;
+            self.add(path, entry);
             return;
         }
-        self.add(path, Entry { bytes, used, stored: header.map(Arc::new).map(Stored::new) });
+        match read_header(&path).and_then(|header| self.check_key(header)) {
+            Ok(header) => entry.stored = Some(Stored::new(Arc::new(header))),
+            Err(err) if is_unreadable(&err) => self.unreadable.push((path.clone(), err)),
+            Err(err) => {
+                self.refused.push((path.clone(), err));
+                if fs::remove_file(&path).is_ok() {
+                    return;
+                }
+            }
+        }
+        self.add(path, entry);
+    }
+
+    fn check_key(&self, header: SegmentHeader) -> Result<SegmentHeader> {
+        match header.key == self.key {
+            true => Ok(header),
+            false => Err(TandemError::invalid_input(CONTEXT, "it belongs to another model, drafter or cache format")),
+        }
+    }
+
+    pub fn refused(&self) -> &[(PathBuf, TandemError)] {
+        &self.refused
+    }
+
+    pub fn unreadable(&self) -> &[(PathBuf, TandemError)] {
+        &self.unreadable
+    }
+
+    pub fn of_other_settings(&self) -> usize {
+        self.of_other_settings
+    }
+
+    fn name_start_of_any_setting(&self) -> String {
+        format!("{FILE_PREFIX}{:016x}-", self.key.of_any_setting().digest())
     }
 
     fn name_start(&self) -> String {
-        format!("{FILE_PREFIX}{:016x}-", self.key.digest())
+        format!("{}{:016x}-", self.name_start_of_any_setting(), self.key.digest())
     }
 
     pub fn path_for(&self, header: &SegmentHeader, end_hash: u64) -> PathBuf {
@@ -320,6 +356,7 @@ pub fn read_header_from(file: &File, path: &Path) -> Result<SegmentHeader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefix_store::fakes::{Folder, KEY};
 
     fn empty_index(limit_bytes: u64) -> SegmentIndex {
         SegmentIndex {
@@ -329,6 +366,9 @@ mod tests {
             total_bytes: 0,
             entries: HashMap::new(),
             by_start: HashMap::new(),
+            refused: Vec::new(),
+            of_other_settings: 0,
+            unreadable: Vec::new(),
         }
     }
 
@@ -342,6 +382,73 @@ mod tests {
         let path = index.path_for(&header, chain.hashes[end - 1]);
         index.insert(path.clone(), Arc::new(header), 1000, SystemTime::now());
         path
+    }
+
+    fn write_segment(dir: &Path, key: StoreKey, name_key: StoreKey) -> PathBuf {
+        let chain = PrefixChain::new(&tokens(2, 1));
+        let header = SegmentHeader { key, first_block: 0, tokens: chain.tokens.clone(), payload_checksum: 0 };
+        let mut bytes = header.encode().expect("encode");
+        bytes.resize(header.file_bytes() as usize, 0);
+        let index = SegmentIndex { dir: dir.to_path_buf(), key: name_key, ..empty_index(0) };
+        let path = index.path_for(&header, chain.hashes[1]);
+        fs::write(&path, bytes).expect("write");
+        path
+    }
+
+    fn scan(folder: &Folder, key: StoreKey) -> SegmentIndex {
+        SegmentIndex::scan(&folder.0, key, 1 << 30).expect("scan")
+    }
+
+    #[test]
+    fn files_of_other_settings_models_and_builds_are_counted_and_kept() {
+        let folder = Folder::new("settings");
+        let others = [
+            StoreKey { drafter_content: 1, block_bytes: 2 * KEY.block_bytes, ..KEY },
+            StoreKey { kv_dtype: KEY.kv_dtype + 1, block_bytes: KEY.block_bytes / 2, ..KEY },
+            StoreKey { gpu_layers: KEY.gpu_layers + 1, ..KEY },
+        ];
+        let strangers = [StoreKey { model_content: 99, ..KEY }, StoreKey { program: 99, ..KEY }];
+        for key in others.iter().chain(&strangers).copied().chain([KEY]) {
+            write_segment(&folder.0, key, key);
+        }
+
+        let index = scan(&folder, KEY);
+
+        assert_eq!((index.of_other_settings(), index.refused().len()), (others.len() + strangers.len(), 0));
+        assert_eq!(index.lookup(&PrefixChain::new(&tokens(2, 1))).len(), 1);
+        assert_eq!((folder.files().len(), index.total_bytes()), (6, folder.bytes()));
+    }
+
+    #[test]
+    fn a_renamed_file_of_another_draft_model_is_refused_by_its_header() {
+        let folder = Folder::new("renamed");
+        let (ours, other) = (StoreKey { drafter_content: 1, ..KEY }, StoreKey { drafter_content: 2, ..KEY });
+        let path = write_segment(&folder.0, other, ours);
+
+        let index = scan(&folder, ours);
+
+        let [(refused, reason)] = index.refused() else { panic!("{} files refused", index.refused().len()) };
+        assert_eq!(refused, &path);
+        assert!(reason.to_string().contains("another model, drafter"), "{reason}");
+        assert!(index.lookup(&PrefixChain::new(&tokens(2, 1))).is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn files_named_by_older_versions_are_kept_and_never_used() {
+        let folder = Folder::new("old_names");
+        let written = write_segment(&folder.0, KEY, KEY);
+        let end = PrefixChain::new(&tokens(2, 1)).hashes[1];
+        for digest in [KEY.digest(), KEY.of_any_setting().digest(), 7] {
+            fs::copy(&written, folder.0.join(format!("tandem-{digest:016x}-{end:016x}-0-2.kv"))).expect("copy");
+        }
+        fs::remove_file(written).expect("remove");
+
+        let index = scan(&folder, KEY);
+
+        assert!(index.lookup(&PrefixChain::new(&tokens(2, 1))).is_empty());
+        assert_eq!((index.of_other_settings(), index.refused().len()), (3, 0));
+        assert_eq!((folder.files().len(), index.total_bytes()), (3, folder.bytes()));
     }
 
     fn tokens(blocks: usize, salt: u32) -> Vec<u32> {

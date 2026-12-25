@@ -1,5 +1,8 @@
-use std::fs::{self, File, FileTimes, OpenOptions};
+#[cfg(windows)]
+use std::fs::OpenOptions;
+use std::fs::{self, File, FileTimes};
 use std::io::Write;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -16,7 +19,9 @@ use crate::prefix_store::index::{LeftBehind, SegmentIndex, SegmentPlan, is_unrea
 use crate::prefix_store::private_file::OwnerOnly;
 
 const CONTEXT: &str = "prefix_store::disk";
+#[cfg(windows)]
 const GENERIC_READ: u32 = 0x8000_0000;
+#[cfg(windows)]
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
 const STOP_LIMIT: Duration = Duration::from_secs(5);
 const STOP_POLL: Duration = Duration::from_millis(1);
@@ -129,17 +134,27 @@ impl<B: ReadBuffer + 'static> SegmentDisk<B> {
     }
 }
 
-impl<B> Drop for SegmentDisk<B> {
-    fn drop(&mut self) {
+impl<B> SegmentDisk<B> {
+    pub fn stop_workers(&mut self) {
         self.reads = None;
         self.writes = None;
         let started = Instant::now();
         while self.threads.iter().any(|thread| !thread.is_finished()) && started.elapsed() < STOP_LIMIT {
             thread::sleep(STOP_POLL);
         }
-        for thread in self.threads.drain(..).filter(JoinHandle::is_finished) {
-            let _ = thread.join();
+        for thread in self.threads.drain(..) {
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                eprintln!("[tandem] prompt store worker did not stop within {:?}; detaching", STOP_LIMIT);
+            }
         }
+    }
+}
+
+impl<B> Drop for SegmentDisk<B> {
+    fn drop(&mut self) {
+        self.stop_workers();
     }
 }
 
@@ -184,9 +199,28 @@ fn serve_reads<B: ReadBuffer>(
     }
 }
 
+#[cfg(windows)]
+fn open_segment(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES).open(path)
+}
+
+#[cfg(windows)]
+fn open_to_set_times(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(path)
+}
+
+#[cfg(not(windows))]
+fn open_segment(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(not(windows))]
+fn open_to_set_times(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
 pub fn read_segment(plan: &SegmentPlan, used: SystemTime, buffer: &mut [u8]) -> ReadOutcome {
-    let opened = OpenOptions::new().access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES).open(&plan.path);
-    let file = match opened {
+    let file = match open_segment(&plan.path) {
         Ok(file) => file,
         Err(err) => return ReadOutcome::Unreadable(err.to_string()),
     };
@@ -216,10 +250,7 @@ fn load_payload(file: &File, plan: &SegmentPlan, buffer: &mut [u8]) -> Result<()
 }
 
 fn set_used(path: &Path, used: SystemTime) {
-    let _ = OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .open(path)
-        .and_then(|file| file.set_times(FileTimes::new().set_modified(used)));
+    let _ = open_to_set_times(path).and_then(|file| file.set_times(FileTimes::new().set_modified(used)));
 }
 
 fn serve_writes<B: ReadBuffer>(owner: &OwnerOnly, jobs: &Receiver<WriterJob<B>>, results: &Sender<WriteDone<B>>) {

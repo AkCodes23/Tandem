@@ -7,12 +7,12 @@ THEMES = {
     "light": {
         "ink": "#191919", "soft": "#666666", "line": "#c2c2c2", "hair": "#e7e7e7", "card": "#f7f8fa",
         "surface": "#ffffff", "tandem": "#257de0", "other": "#a3a8b0", "gpu": "#257de0", "cpu": "#f47230",
-        "disk": "#00b894", "gpu_wash": "#e9f2fd", "cpu_wash": "#fef0e8", "disk_wash": "#e3f7f2", "on_fill": "#ffffff", "before": "#a9cdf5",
+        "disk": "#00b894", "gpu_wash": "#e9f2fd", "cpu_wash": "#fef0e8", "disk_wash": "#e3f7f2", "on_fill": "#ffffff", "first": "#c8def8", "second": "#76abea",
     },
     "dark": {
         "ink": "#efefef", "soft": "#9ba3ad", "line": "#474d56", "hair": "#2a3038", "card": "#161b22",
         "surface": "#0d1117", "tandem": "#338ced", "other": "#6b727c", "gpu": "#338ced", "cpu": "#e76624",
-        "disk": "#00a888", "gpu_wash": "#10233a", "cpu_wash": "#331c10", "disk_wash": "#0a2b26", "on_fill": "#ffffff", "before": "#27507d",
+        "disk": "#00a888", "gpu_wash": "#10233a", "cpu_wash": "#331c10", "disk_wash": "#0a2b26", "on_fill": "#ffffff", "first": "#18304b", "second": "#275b95",
     },
 }
 

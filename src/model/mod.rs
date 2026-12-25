@@ -24,6 +24,7 @@ use crate::cuda::{CudaContext, DevicePtr};
 use crate::error::{Result, TandemError};
 use crate::gguf::{ChunkedWeightReader, GgufFile};
 use crate::kv_cache::{KV_BLOCK_SIZE, PagedKvManager};
+pub use crate::kv_cache::KvDType;
 use crate::memory::vram_arena::align_up;
 use crate::memory::{
     DEFAULT_PINNED_POOL_BYTES, DEFAULT_STAGING_CHUNK_BYTES,
@@ -42,11 +43,11 @@ pub use stream::StreamSlots;
 pub(crate) use generate::verify_round;
 pub use generate::{DraftStats, GenerateOptions, GenerateResult, StopReason};
 use layout::{BlockCosts, Layout, LayoutRequest, MovableTable, TablePlace};
-use scratch::ScratchLayout;
+use scratch::{ScratchLayout, ScratchOptions};
 pub use short_context::ShortContext;
 pub use token_table::TokenTable;
 pub use upload::{MatrixWeight, StackedPart, StackedWeight};
-use upload::{WeightUploader, gpu_tensor_bytes, open_model};
+use upload::{WeightUploader, gpu_tensor_bytes, is_packed, open_model};
 
 pub const DEFAULT_CONTEXT_CAP: usize = 2048;
 const TOKEN_TABLE: &str = "token_embd.weight";
@@ -54,37 +55,6 @@ const TOKEN_TABLE: &str = "token_embd.weight";
 /// Host RAM held back for the runtime, the tokenizer and I/O staging on top of the free floor.
 const HOST_RUNTIME_RESERVE_BYTES: usize = 256 * 1024 * 1024;
 const TOKENS_READY_AT_LOAD: usize = 4096;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KvDType {
-    #[default]
-    F16,
-    Q8_0,
-}
-
-impl KvDType {
-    pub const fn as_dtype(self) -> DType {
-        match self {
-            Self::F16 => DType::F16,
-            Self::Q8_0 => DType::Q8_0,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::F16 => "fp16",
-            Self::Q8_0 => "q8_0",
-        }
-    }
-
-    pub fn parse_cli(raw: &str) -> std::result::Result<Self, String> {
-        match raw.to_ascii_lowercase().as_str() {
-            "fp16" | "f16" => Ok(Self::F16),
-            "q8_0" | "q8" => Ok(Self::Q8_0),
-            _ => Err(format!("invalid --kv-dtype '{raw}' (expected auto, fp16 or q8_0)")),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct LayerWeights {
@@ -247,10 +217,22 @@ impl LoadedModel {
             TandemError::invalid_input("LoadedModel::load_with_options", "shared GPU bytes overflow")
         })?;
 
+        let all_packed = all_weights_packed(&gguf, &config);
+        let ffn_gated = all_ffn_gated(&gguf, &config);
+        let draft_logits_bytes = drafter.map_or(0, |file| {
+            dflash::MOST_USERS_IN_A_PASS * file.config().block_size * file.config().vocab_size * size_of::<f32>()
+        });
+        let scratch_options = |kv_dtype: KvDType| ScratchOptions {
+            kv_dtype,
+            all_packed,
+            has_drafter: drafter.is_some(),
+            draft_logits_bytes,
+            ffn_gated,
+        };
         let movable_table = movable_table(&gguf, &config)?;
-        let costs_of = |blocks| {
+        let costs_of = |blocks, kv_dtype| {
             Ok(BlockCosts {
-                scratch_bytes: ScratchLayout::required_bytes(&config, blocks)?,
+                scratch_bytes: ScratchLayout::required_bytes_for(&config, blocks, scratch_options(kv_dtype))?,
                 drafter_bytes: drafter.map_or(Ok(0), |file| file.vram_bytes(&config, blocks))?,
             })
         };
@@ -404,7 +386,7 @@ impl LoadedModel {
             Some(memory) => kv_manager.backed_by(Box::new(memory)),
             None => kv_manager,
         };
-        let scratch = ScratchLayout::allocate(&mut arena, &config, kv_blocks)?;
+        let scratch = ScratchLayout::allocate_for(&mut arena, &config, kv_blocks, scratch_options(kv_dtype))?;
 
         Ok(Self {
             config,
@@ -536,6 +518,49 @@ fn read_cpu_f32_vec<R: std::io::Read + std::io::Seek>(
             format!("CPU norm/bias tensor '{name}' has unsupported dtype {other} (expected F32 or F16)"),
         )),
     }
+}
+
+fn all_weights_packed(gguf: &GgufFile, config: &ModelConfig) -> bool {
+    let packed_tensor = |name: &str| {
+        gguf.tensor(name)
+            .and_then(|info| info.dtype)
+            .is_some_and(is_packed)
+    };
+    if !config.tie_word_embeddings && !packed_tensor("output.weight") {
+        return false;
+    }
+    if config.tie_word_embeddings && !packed_tensor(TOKEN_TABLE) {
+        return false;
+    }
+    (0..config.num_layers).all(|l| {
+        [
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_output.weight",
+            "ffn_gate.weight",
+            "ffn_up.weight",
+            "ffn_down.weight",
+        ]
+        .into_iter()
+        .all(|suffix| packed_tensor(&format!("blk.{l}.{suffix}")))
+    })
+}
+
+fn all_ffn_gated(gguf: &GgufFile, config: &ModelConfig) -> bool {
+    let ffn = config.ffn_dim;
+    if ffn == 0 || ffn % 128 != 0 || (2 * ffn).div_ceil(crate::ops::packed::GROUP_OUTS) <= 128 {
+        return false;
+    }
+    let dtype_of = |name: &str| gguf.tensor(name).and_then(|info| info.dtype);
+    (0..config.num_layers).all(|l| {
+        let gate = dtype_of(&format!("blk.{l}.ffn_gate.weight"));
+        let up = dtype_of(&format!("blk.{l}.ffn_up.weight"));
+        let down = dtype_of(&format!("blk.{l}.ffn_down.weight"));
+        matches!(gate, Some(DType::Q4K | DType::Q5_0 | DType::Q8_0))
+            && gate == up
+            && down.is_some_and(is_packed)
+    })
 }
 
 fn movable_table(gguf: &GgufFile, config: &ModelConfig) -> Result<Option<MovableTable>> {

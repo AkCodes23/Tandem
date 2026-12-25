@@ -10,6 +10,37 @@ use crate::tensor::DType;
 
 pub const KV_BLOCK_SIZE: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvDType {
+    #[default]
+    F16,
+    Q8_0,
+}
+
+impl KvDType {
+    pub const fn as_dtype(self) -> DType {
+        match self {
+            Self::F16 => DType::F16,
+            Self::Q8_0 => DType::Q8_0,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "fp16",
+            Self::Q8_0 => "q8_0",
+        }
+    }
+
+    pub fn parse_cli(raw: &str) -> std::result::Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "fp16" | "f16" => Ok(Self::F16),
+            "q8_0" | "q8" => Ok(Self::Q8_0),
+            _ => Err(format!("invalid --kv-dtype '{raw}' (expected auto, fp16 or q8_0)")),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct KvConfig {
     pub num_layers: usize,

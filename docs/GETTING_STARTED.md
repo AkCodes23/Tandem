@@ -1,6 +1,6 @@
 # Getting started
 
-This page explains how to build, run and call TANDEM v0.2.0, which is in development. [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works, and [BENCHMARKS.md](BENCHMARKS.md) has the measurements.
+This page explains how to build, run and call TANDEM v0.2.1, which is in development. [ARCHITECTURE.md](ARCHITECTURE.md) explains how it works, and [BENCHMARKS.md](BENCHMARKS.md) has the measurements.
 
 [Requirements](#requirements) · [Build](#build) · [Models](#models) · [Run and serve](#run-and-serve) · [Options](#options) · [HTTP API](#http-api) · [Benchmarks](#benchmarks) · [Troubleshooting](#troubleshooting)
 
@@ -106,7 +106,7 @@ These options exist only for `serve`:
 | `--max-batch N` | 8 | Users served at the same time, above 0. Values over 32 count as 32 |
 | `--deadline-ms N` | 600000 | Time limit of a request in milliseconds, above 0. A request can set its own |
 | `--api-key KEY` | none | Requires this key. Without the option, TANDEM reads `TANDEM_API_KEY` |
-| `--prefix-cache-dir DIR` | off | Saves prompts to this folder and loads them after a restart. They contain your text without encryption. With `--draft-model` they are saved but not loaded |
+| `--prefix-cache-dir DIR` | off | Saves prompts to this folder and loads them after a restart. They contain your text without encryption. A prompt saved with a `--draft-model` loads only with the same one |
 | `--prefix-cache-mib N` | 4096 | Size limit of that folder, above 0 |
 
 ## HTTP API

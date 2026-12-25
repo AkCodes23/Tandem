@@ -12,8 +12,9 @@ use crate::memory::{GPU_ALIGNMENT_BYTES, VramArena, VramBudget};
 use crate::model::scratch::MAX_BATCH_ROWS;
 use crate::model::upload::{MatrixWeight, WeightUploader, gpu_tensor_bytes};
 use crate::model::{LoadedModel, ModelConfig};
-use crate::ops::dflash::{DflashOps, DraftRows, SELECTOR_TOP_K};
+use crate::ops::dflash::{DflashOps, DraftRows, choices_per_user};
 use crate::ops::{AttentionTile, PackedOps, PackedWeight, packed_acts_bytes};
+use crate::prefix_store::{PlaneCopy, PlaneShape};
 use crate::tensor::TensorView;
 
 pub use config::DflashConfig;
@@ -23,8 +24,18 @@ const CONTEXT: &str = "DraftModel::load";
 const WORD_BYTES: usize = 4;
 const F16_BYTES: usize = 2;
 const REQUEST_WORDS: usize = 4;
+const RESULTS_WORD: usize = MOST_USERS_IN_A_PASS * REQUEST_WORDS;
 const STAGING_BYTES: usize = 32 * 1024 * 1024;
 const RESERVE_HELD_BY_THE_MAIN_MODEL: usize = 0;
+
+pub const MOST_USERS_IN_A_PASS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftAsk {
+    pub seq: u64,
+    pub token: u32,
+    pub pos: usize,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DraftBlock {
@@ -85,7 +96,6 @@ struct DraftBuffers {
     features: DevicePtr,
     dynamic: DevicePtr,
     rows: DraftRows,
-    candidates: DevicePtr,
     values: DevicePtr,
     previous: DevicePtr,
     next: DevicePtr,
@@ -94,27 +104,24 @@ struct DraftBuffers {
 
 impl DraftBuffers {
     fn build(config: &DflashConfig, mut alloc: impl FnMut(usize) -> Result<DevicePtr>) -> Result<Self> {
-        let rows = config.block_size;
-        let choices = config.draft_steps() * SELECTOR_TOP_K;
+        let rows = MOST_USERS_IN_A_PASS * config.block_size;
+        let choices = MOST_USERS_IN_A_PASS * choices_per_user(config.block_size);
         let features = alloc(packed_acts_bytes(MAX_BATCH_ROWS, config.feature_dim()))?;
         let mut words = |count: usize| alloc(count * WORD_BYTES);
-        let dynamic = words(rows * config.conv_dim())?;
-        let anchor = words(1 + choices)?;
         Ok(Self {
             features,
-            dynamic,
+            dynamic: words(rows * config.conv_dim())?,
             rows: DraftRows {
                 token_ids: words(rows)?,
                 positions: words(rows)?,
                 seq_lens: words(rows)?,
                 row_table: words(rows)?,
-                tile: words(AttentionTile::WORDS)?,
-                anchor,
-                count: rows as u32,
+                tiles: words(MOST_USERS_IN_A_PASS * AttentionTile::WORDS)?,
+                choices: words(choices)?,
+                block: config.block_size as u32,
             },
-            candidates: anchor.byte_add(WORD_BYTES),
             values: words(choices)?,
-            previous: words((1 + choices) * config.selector_rank)?,
+            previous: words(choices * config.selector_rank)?,
             next: words(choices * config.selector_rank)?,
             gate: words(rows * config.selector_rank)?,
         })
@@ -158,9 +165,24 @@ pub struct DraftModel {
     arena: VramArena,
     weights: DraftWeights,
     pools: Vec<(DevicePtr, DevicePtr)>,
+    plane_bytes: usize,
     buffers: DraftBuffers,
     host: PinnedHostBuffer,
     lm_head: PackedWeight,
+    most_users: usize,
+}
+
+/// DFlash2 draft logits (`users * block * vocab * 4`) alias `target.scratch.workspace` starting
+/// at offset 0 (disjoint in time from attention, FFN, and target logits).
+fn users_whose_logits_fit(config: &DflashConfig, workspace_bytes: usize) -> Result<usize> {
+    let room = workspace_bytes / WORD_BYTES;
+    match room / (config.block_size * config.vocab_size) {
+        0 => Err(TandemError::invalid_input(
+            CONTEXT,
+            format!("{} rows of {} logits need more room than {room} values", config.block_size, config.vocab_size),
+        )),
+        users => Ok(users.min(MOST_USERS_IN_A_PASS)),
+    }
 }
 
 fn packed(weight: MatrixWeight, name: &str) -> Result<PackedWeight> {
@@ -220,6 +242,12 @@ impl DraftReader<'_, '_> {
     }
 }
 
+fn address_in(pools: &[(DevicePtr, DevicePtr)], plane_bytes: usize, copy: &PlaneCopy) -> Option<DevicePtr> {
+    let (k_pool, v_pool) = pools.get(copy.plane / 2)?;
+    let pool = if copy.plane % 2 == 0 { k_pool } else { v_pool };
+    (copy.plane_bytes.end <= plane_bytes).then(|| pool.byte_add(copy.plane_bytes.start))
+}
+
 impl DraftModel {
     pub fn load(ctx: &CudaContext, file: &DraftFile, target: &LoadedModel) -> Result<Self> {
         let kv_blocks = target.kv_manager.total_blocks();
@@ -241,14 +269,16 @@ impl DraftModel {
         let plane = |index: usize| kv_base.byte_add(index * sizes.plane);
         let pools = (0..config.num_layers).map(|layer| (plane(2 * layer), plane(2 * layer + 1))).collect();
         let buffers = DraftBuffers::build(&config, |bytes| Ok(arena.alloc_scratch(bytes)?.ptr))?;
-        let host_words = REQUEST_WORDS + 2 * config.draft_steps();
+        let host_words = RESULTS_WORD + MOST_USERS_IN_A_PASS * 2 * config.draft_steps();
         Ok(Self {
             ops: DflashOps::new(ctx)?,
             host: ctx.alloc_pinned(host_words * WORD_BYTES)?,
+            most_users: users_whose_logits_fit(&config, target.scratch.workspace.byte_len)?,
             config,
             arena,
             weights,
             pools,
+            plane_bytes: sizes.plane,
             buffers,
             lm_head,
         })
@@ -262,28 +292,41 @@ impl DraftModel {
         self.config.block_size
     }
 
+    pub(super) fn kv_shape(&self, pool_blocks: usize) -> PlaneShape {
+        let block_bytes = KV_BLOCK_SIZE * self.config.kv_dim() * F16_BYTES;
+        PlaneShape { planes: 2 * self.pools.len(), block_bytes, pool_blocks }
+    }
+
+    pub(super) fn kv_address(&self, copy: &PlaneCopy) -> Option<DevicePtr> {
+        address_in(&self.pools, self.plane_bytes, copy)
+    }
+
+    pub fn most_users(&self) -> usize {
+        self.most_users
+    }
+
     fn host_ptr(&self, word: usize) -> DevicePtr {
         self.host.device_ptr().byte_add(word * WORD_BYTES)
     }
 
-    pub(super) fn block_tokens(&self, token: u32) -> Vec<u32> {
-        let mut tokens = vec![self.config.mask_token; self.config.block_size];
-        tokens[0] = token;
-        tokens
+    pub(super) fn block_tokens(&self, asks: &[DraftAsk]) -> Vec<u32> {
+        let masks = std::iter::repeat_n(self.config.mask_token, self.config.draft_steps());
+        asks.iter().flat_map(|ask| std::iter::once(ask.token).chain(masks.clone())).collect()
     }
 
-    pub(super) fn write_request(&mut self, token: u32, position: u32) {
-        let request = [token, position, 0, self.config.mask_token];
-        let bytes = self.host.as_mut_slice();
-        for (slot, word) in bytes.chunks_exact_mut(WORD_BYTES).zip(request) {
+    pub(super) fn write_requests(&mut self, asks: &[DraftAsk]) {
+        let mask = self.config.mask_token;
+        let words = asks.iter().zip(0u32..).flat_map(|(ask, table)| [ask.token, ask.pos as u32, table, mask]);
+        for (slot, word) in self.host.as_mut_slice().chunks_exact_mut(WORD_BYTES).zip(words) {
             slot.copy_from_slice(&word.to_le_bytes());
         }
     }
 
-    pub(super) fn read_block(&self) -> Result<DraftBlock> {
+    pub(super) fn read_block(&self, user: usize) -> Result<DraftBlock> {
         let steps = self.config.draft_steps();
-        let words: Vec<[u8; WORD_BYTES]> = self.host.as_slice()[REQUEST_WORDS * WORD_BYTES..]
+        let words: Vec<[u8; WORD_BYTES]> = self.host.as_slice()[(RESULTS_WORD + user * 2 * steps) * WORD_BYTES..]
             .chunks_exact(WORD_BYTES)
+            .take(2 * steps)
             .map(|word| [word[0], word[1], word[2], word[3]])
             .collect();
         let tokens: Vec<u32> = words[..steps].iter().map(|word| u32::from_le_bytes(*word)).collect();
@@ -304,4 +347,19 @@ fn read_weights(ctx: &CudaContext, file: &DraftFile, arena: &mut VramArena) -> R
     let weights = DraftReader(&mut uploader).weights(file.config.num_layers)?;
     uploader.finish_during(|| Ok(()))?;
     Ok(weights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_that_reaches_past_its_plane_gets_no_address() {
+        let pools = [(DevicePtr(1000), DevicePtr(2000)), (DevicePtr(3000), DevicePtr(4000))];
+        let address = |plane, plane_bytes| address_in(&pools, 100, &PlaneCopy { plane, plane_bytes, payload: 0..0 });
+
+        assert_eq!([0, 1, 2, 3].map(|plane| address(plane, 60..100)), [1060, 2060, 3060, 4060].map(|at| Some(DevicePtr(at))));
+        assert_eq!(address(0, 60..101), None);
+        assert_eq!(address(4, 0..10), None);
+    }
 }

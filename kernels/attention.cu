@@ -6,25 +6,12 @@
 #define TANDEM_WEIGHT_SCALE 32768.0f
 #define TANDEM_ASYNC_WAIT() asm volatile("cp.async.wait_all;")
 
-// Hardware IEEE-754 binary16 <-> binary32 PTX conversions (NVRTC-safe, no <cuda_fp16.h>).
-TANDEM_DEVICE_INLINE float tandem_f16_to_f32(unsigned short h) {
-    float f;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    return f;
-}
-
-TANDEM_DEVICE_INLINE unsigned short tandem_f32_to_f16(float f) {
-    unsigned short h;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
-    return h;
-}
-
 TANDEM_DEVICE_INLINE unsigned int tandem_pack_f16(float lo, float hi) {
-    return static_cast<unsigned int>(tandem_f32_to_f16(lo)) | (static_cast<unsigned int>(tandem_f32_to_f16(hi)) << 16u);
+    return static_cast<unsigned int>(tandem_float_to_half(lo)) | (static_cast<unsigned int>(tandem_float_to_half(hi)) << 16u);
 }
 
 TANDEM_DEVICE_INLINE float tandem_f16_pair_sum(unsigned int pair) {
-    return tandem_f16_to_f32(static_cast<unsigned short>(pair)) + tandem_f16_to_f32(static_cast<unsigned short>(pair >> 16));
+    return tandem_half_to_float(static_cast<unsigned short>(pair)) + tandem_half_to_float(static_cast<unsigned short>(pair >> 16));
 }
 
 TANDEM_DEVICE_INLINE unsigned int tandem_scale_bytes_f16(unsigned int bytes, unsigned int pick, unsigned int scale) {
@@ -113,10 +100,11 @@ TANDEM_DEVICE_INLINE void tandem_store_kv_q8_0_warp(
     unsigned int lane,
     kv_block_q8_0* dst
 ) {
+    const bool bad = __ballot_sync(0xFFFFFFFFu, tandem_is_nonfinite_f32(val)) != 0u;
     const float amax = tandem_warp_reduce_max_all(fabsf(val));
-    const float d = amax / 127.0f;
-    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
-    int q = __float2int_rn(val * id);
+    const float d = bad ? TANDEM_QUIET_NAN_F32 : (amax / 127.0f);
+    const float id = (d != 0.0f && !bad) ? (1.0f / d) : 0.0f;
+    int q = bad ? 0 : __float2int_rn(val * id);
     if (q > 127) {
         q = 127;
     } else if (q < -127) {
@@ -124,7 +112,7 @@ TANDEM_DEVICE_INLINE void tandem_store_kv_q8_0_warp(
     }
     dst->qs[lane] = static_cast<signed char>(q);
     if (lane == 0u) {
-        dst->d_f16 = tandem_f32_to_f16(d);
+        dst->d_f16 = tandem_float_to_half(d);
     }
 }
 
@@ -220,8 +208,8 @@ struct KvF16 {
         const unsigned int words[4] = {r.x, r.y, r.z, r.w};
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            out[2 * i] = tandem_f16_to_f32(static_cast<unsigned short>(words[i] & 0xFFFFu));
-            out[2 * i + 1] = tandem_f16_to_f32(static_cast<unsigned short>(words[i] >> 16u));
+            out[2 * i] = tandem_half_to_float(static_cast<unsigned short>(words[i] & 0xFFFFu));
+            out[2 * i + 1] = tandem_half_to_float(static_cast<unsigned short>(words[i] >> 16u));
         }
     }
     template <int RUN>
@@ -271,7 +259,7 @@ struct KvQ8_0 {
         return r;
     }
     TANDEM_DEVICE_INLINE static void unpack(const Raw& r, float* out) {
-        const float scale = tandem_f16_to_f32(r.scale);
+        const float scale = tandem_half_to_float(r.scale);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const short pair = static_cast<short>(r.pairs[i]);
@@ -396,7 +384,7 @@ TANDEM_DEVICE_INLINE void tandem_attend_row(
     const int chunks = head_dim >> 4;
 
     for (int d = tid; d < head_dim; d += threads) {
-        s_q[d] = tandem_f16_to_f32(q[d]);
+        s_q[d] = tandem_half_to_float(q[d]);
     }
     __syncthreads();
 
@@ -503,7 +491,7 @@ TANDEM_DEVICE_INLINE void tandem_attend_row(
         for (int w = 0; w < warps; ++w) {
             value += s_out[w][d];
         }
-        out[d] = tandem_f32_to_f16(value * inv_sum);
+        out[d] = tandem_float_to_half(value * inv_sum);
     }
 }
 
@@ -659,7 +647,7 @@ TANDEM_DEVICE_INLINE void tandem_mma_f16_sum16(unsigned int* c, const unsigned i
 TANDEM_DEVICE_INLINE void tandem_add_f16_pairs(float* sums, const unsigned int* pairs) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        sums[i] += tandem_f16_to_f32(static_cast<unsigned short>(pairs[i >> 1] >> ((i & 1) * 16)));
+        sums[i] += tandem_half_to_float(static_cast<unsigned short>(pairs[i >> 1] >> ((i & 1) * 16)));
     }
 }
 

@@ -33,7 +33,7 @@ pub fn answer(writer: &mut TcpStream, body: &[u8], server: Server) -> io::Result
     match parsed {
         Ok((model, grouped, request)) => run(writer, request, server, |handle| {
             let (created, seed) = request_seed(handle.req_id);
-            Responses { seed, created, model: quoted(&model), grouped }
+            Responses { seed, created, model: quoted(&model), grouped, seq: 0 }
         }),
         Err(reason) => Responses::refuse(writer, &Failure::invalid(reason)),
     }
@@ -153,9 +153,16 @@ struct Responses {
     created: u64,
     model: String,
     grouped: Grouped,
+    seq: u64,
 }
 
 impl Responses {
+    fn emit(&mut self, name: &str, fields: &str) -> String {
+        let seq = self.seq;
+        self.seq += 1;
+        event(name, &format!(r#","sequence_number":{seq}{fields}"#))
+    }
+
     fn id(&self, prefix: &str, at: usize) -> String {
         format!("{prefix}_{:016x}{at:04x}", self.seed)
     }
@@ -202,7 +209,7 @@ impl Responses {
             .iter()
             .enumerate()
             .filter(|(_, part)| part.is_complete())
-            .map(|(at, part)| self.item(at, part, ""))
+            .map(|(at, part)| self.item(at, part, r#","status":"completed""#))
             .collect();
         let mut rest = format!(
             r#","usage":{{"input_tokens":{},"output_tokens":{},"total_tokens":{}}}"#,
@@ -217,12 +224,12 @@ impl Responses {
         (status, self.response(status, &output.join(","), &rest))
     }
 
-    fn lifecycle(&self, name: &str, response: &str) -> String {
-        event(name, &format!(r#","response":{response}"#))
+    fn lifecycle(&mut self, name: &str, response: &str) -> String {
+        self.emit(name, &format!(r#","response":{response}"#))
     }
 
-    fn item_event(&self, name: &str, at: usize, item: &str) -> String {
-        event(name, &format!(r#","output_index":{at},"item":{item}"#))
+    fn item_event(&mut self, name: &str, at: usize, item: &str) -> String {
+        self.emit(name, &format!(r#","output_index":{at},"item":{item}"#))
     }
 }
 
@@ -232,15 +239,15 @@ impl Dialect for Responses {
     }
 
     fn alive(&self) -> String {
-        self.lifecycle("response.in_progress", &self.response("in_progress", "", ""))
+        ": keepalive\n\n".to_string()
     }
 
-    fn opened(&self, at: usize, part: &Part) -> String {
+    fn opened(&mut self, at: usize, part: &Part) -> String {
         let item = self.item(at, part, r#","status":"in_progress""#);
         self.item_event("response.output_item.added", at, &item)
     }
 
-    fn grew(&self, at: usize, part: &Part, piece: &str) -> String {
+    fn grew(&mut self, at: usize, part: &Part, piece: &str) -> String {
         let (name, content) = match part.kind {
             Kind::Reasoning => ("response.reasoning_text.delta", r#","content_index":0"#),
             Kind::Text => ("response.output_text.delta", r#","content_index":0"#),
@@ -248,17 +255,39 @@ impl Dialect for Responses {
         };
         let id = self.item_id(at, part);
         let delta = quoted(piece);
-        event(name, &format!(r#","item_id":"{id}","output_index":{at}{content},"delta":{delta}"#))
+        self.emit(name, &format!(r#","item_id":"{id}","output_index":{at}{content},"delta":{delta}"#))
     }
 
-    fn closed(&self, at: usize, part: &Part) -> String {
-        match part.is_complete() {
-            true => self.item_event("response.output_item.done", at, &self.item(at, part, "")),
-            false => String::new(),
+    fn closed(&mut self, at: usize, part: &Part) -> String {
+        if !part.is_complete() {
+            return String::new();
         }
+        let id = self.item_id(at, part);
+        let text = quoted(&part.text);
+        let mut out = match &part.kind {
+            Kind::Text => {
+                let mut events = self.emit(
+                    "response.output_text.done",
+                    &format!(r#","item_id":"{id}","output_index":{at},"content_index":0,"text":{text}"#),
+                );
+                let content_part = format!(r#"{{"type":"output_text","text":{text},"annotations":[]}}"#);
+                events.push_str(&self.emit(
+                    "response.content_part.done",
+                    &format!(r#","item_id":"{id}","output_index":{at},"content_index":0,"part":{content_part}"#),
+                ));
+                events
+            }
+            Kind::Call(_) => self.emit(
+                "response.function_call_arguments.done",
+                &format!(r#","item_id":"{id}","output_index":{at},"arguments":{text}"#),
+            ),
+            Kind::Reasoning => String::new(),
+        };
+        out.push_str(&self.item_event("response.output_item.done", at, &self.item(at, part, r#","status":"completed""#)));
+        out
     }
 
-    fn end(&self, parts: &[Part], totals: Totals) -> String {
+    fn end(&mut self, parts: &[Part], totals: Totals) -> String {
         let (status, response) = self.finished(parts, totals);
         self.lifecycle(&format!("response.{status}"), &response)
     }
@@ -267,7 +296,7 @@ impl Dialect for Responses {
         self.finished(parts, totals).1
     }
 
-    fn failed(&self, failure: &Failure) -> String {
+    fn failed(&mut self, failure: &Failure) -> String {
         let error = format!(r#","error":{{"code":"{}","message":{}}}"#, failure.code, quoted(&failure.message));
         self.lifecycle("response.failed", &self.response("failed", "", &error))
     }
